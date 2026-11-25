@@ -14,7 +14,7 @@ L_dropout_prob: 0.0
 scale_dropout_prob: 0.0
 
 embedding_noise_std: 0.0
-input_noise_std: 0.0
+input_noise_std: 0.1
 seed: 0
 
 gnn_inputs: [L, scale]

@@ -119,9 +119,7 @@ run_linear_cluster() {
         +embedding=dino_sp \
         +ablation=full \
         model.history_window=0 \
-        model.hidden_dim=64 \
         model.L_dropout_prob=0 \
-        model.scale_dropout_prob=0.5 \
         model.embedding_noise_std=0.1 \
         model.L_skip_connection=true \
         model.interaction_dim=2 \
@@ -186,7 +184,6 @@ run_membrane_stiffness() {
         +embedding=dino_sp \
         '+ablation/int=glob(*)' \
         training.rollout.enabled=false \
-        model.embedding_noise_std=0.2 \
         model.seed=range\(0,200,10\)
 
     # fourier_32 / conv_256 — 20 seeds, full ablation only.
@@ -197,7 +194,6 @@ run_membrane_stiffness() {
         +embedding=fourier_32,conv_256 \
         +ablation/int=full \
         training.rollout.enabled=false \
-        model.embedding_noise_std=0.2 \
         model.seed=range\(0,200,10\)
 
     # fourier_32 / conv_256 — 5 seeds, encoder-comparison ablations only.
@@ -208,7 +204,6 @@ run_membrane_stiffness() {
         +embedding=fourier_32,conv_256 \
         +ablation/int=static,spatial,temporal \
         training.rollout.enabled=false \
-        model.embedding_noise_std=0.2 \
         model.seed=range\(0,50,10\)
 }
 
@@ -325,7 +320,6 @@ run_grok_h64() {
         +embedding=dino_sp \
         +ablation=full_velocity \
         model.L_dropout_prob=0.3 \
-        model.scale_dropout_prob=0.3 \
         model.embedding_dim=3 \
         model.hidden_dim=64 \
         training.n_epochs=200 \
@@ -377,7 +371,6 @@ run_cell_dino() {
         +embedding=cell_dino \
         +ablation/int=full \
         training.rollout.enabled=false \
-        model.embedding_noise_std=0.2 \
         dataloader.gpu_cache_memory=60GB \
         model.seed=range\(0,200,10\)
 
