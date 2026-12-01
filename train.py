@@ -191,15 +191,22 @@ def _to_physical_units(embeddings, cache_dir, cache_id, traj_indices, units):
 
 
 def _normalize_scale(embeddings, cache_dir, cache_id, traj_indices, group_key,
-                     rescale_states=True):
+                     rescale_states=True, target="geomean"):
     """Rescale crop sides (and by default positions and velocities) so every group's median valid crop side is equal.
 
     Removes cell size as a group fingerprint (e.g. the 7.5x HeLa/PSC gap in
     real_dic_psc_late) while keeping each group's relative size variation:
-    crop sides are multiplied by target / median_g, where target is the
-    geometric mean of the group medians. `group_key` names a per-slot
+    crop sides are multiplied by target / median_g. `group_key` names a per-slot
     `sim_metadata` field such as "dataset_id" or "video_id". The scale input,
     its velocity and the scale target all read these crop sides.
+
+    Two targets:
+      * target="geomean" (the default): the geometric mean of the group
+        medians, so values stay in the input units (px or µm). Integer crop
+        sides are rounded back to their integer dtype.
+      * target="median": 1, so each group is divided by its own median and
+        every group's median becomes exactly 1 ("cell sizes"). Crop sides are
+        always stored as float, since rounding values near 1 would erase them.
 
     Two modes:
       * rescale_states=True ("full", the default): states and next_states
@@ -226,15 +233,23 @@ def _normalize_scale(embeddings, cache_dir, cache_id, traj_indices, group_key,
         sides = torch.cat([embeddings[t]["crop_sides"][valid[t] & (groups[t] == g)].float()
                            for t in traj_indices])
         medians[g] = sides.median().item()
-    target = torch.tensor(list(medians.values())).log().mean().exp().item()
-    factors = {g: target / m for g, m in medians.items()}
+    if target == "geomean":
+        target_value = torch.tensor(list(medians.values())).log().mean().exp().item()
+    elif target == "median":
+        target_value = 1.0
+    else:
+        raise ValueError(f"scale_norm target={target!r}; expected 'geomean' or 'median'")
+    factors = {g: target_value / m for g, m in medians.items()}
 
     for t in traj_indices:
         f = torch.tensor([factors[g] for g in groups[t].tolist()])  # (N,)
         cs = embeddings[t]["crop_sides"]
         # Integer sides are rounded back to the stored dtype, since downstream
-        # readers expect integers. Float sides (µm, from _to_physical_units) stay unrounded.
-        if cs.is_floating_point():
+        # readers expect integers. Float sides (µm, from _to_physical_units) stay
+        # unrounded, and "median" sides (~1) are always float.
+        if target == "median":
+            embeddings[t]["crop_sides"] = cs.float() * f
+        elif cs.is_floating_point():
             embeddings[t]["crop_sides"] = cs * f
         else:
             embeddings[t]["crop_sides"] = torch.round(cs.float() * f).to(cs.dtype)
@@ -245,7 +260,7 @@ def _normalize_scale(embeddings, cache_dir, cache_id, traj_indices, group_key,
         for key in ("states", "next_states"):
             # Already-converted states (physical units) take precedence over disk.
             embeddings[t][key] = embeddings[t].get(key, traj[key]) * f[None, :, None]
-    return medians, target, factors
+    return medians, target_value, factors
 
 
 @torch.no_grad()
@@ -478,19 +493,30 @@ def main(cfg: DictConfig) -> None:
     # `+dataloader.scale_norm_mode`: "full" (default) also rescales positions and
     # velocities by the group factor; "crop_sides" rescales only the crop sides
     # and leaves states/next_states in raw pixels.
+    # `+dataloader.scale_norm_target`: "geomean" (default) maps every group median
+    # to the geometric mean of the medians (input units); "median" divides each
+    # group by its own median, so every median becomes 1 ("cell sizes"). With
+    # "median", crop sides shrink ~target-fold, so scale_mse (and in "full" mode
+    # the position/velocity MSE) shrink ~target^2-fold; rebalance with
+    # training.loss_terms. seg_ablation needs int crop sides and will reject them.
     scale_norm = cfg.dataloader.get("scale_norm", None)
     if scale_norm is not None and embeddings is not None:
         mode = cfg.dataloader.get("scale_norm_mode", "full")
         if mode not in ("full", "crop_sides"):
             raise ValueError(
                 f"dataloader.scale_norm_mode={mode!r}; expected 'full' or 'crop_sides'")
-        medians, target, factors = _normalize_scale(
+        target = cfg.dataloader.get("scale_norm_target", "geomean")
+        if target not in ("geomean", "median"):
+            raise ValueError(
+                f"dataloader.scale_norm_target={target!r}; expected 'geomean' or 'median'")
+        medians, target_value, factors = _normalize_scale(
             embeddings, cache_dir, cache_id, traj_indices, str(scale_norm),
-            rescale_states=(mode == "full"))
-        print(f"\nscale_norm={scale_norm} (mode={mode}): median crop side "
-              + ", ".join(f"{g}: {m:.0f} -> x{factors[g]:.3f}" for g, m in medians.items())
-              + f" (target {target:.1f})")
+            rescale_states=(mode == "full"), target=target)
+        print(f"\nscale_norm={scale_norm} (mode={mode}, target={target}): median crop side "
+              + ", ".join(f"{g}: {m:.0f} -> x{factors[g]:.3g}" for g, m in medians.items())
+              + f" (target {target_value:.1f})")
         mlflow.log_param("scale_norm.mode", mode)
+        mlflow.log_param("scale_norm.target", target)
         mlflow.log_params({f"scale_norm.factor_{g}": round(f, 6) for g, f in factors.items()})
 
     # --- Segmentation / tracking ablation ---------------------------------
