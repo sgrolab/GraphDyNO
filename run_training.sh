@@ -122,7 +122,8 @@ run_linear_cluster() {
         model.L_dropout_prob=0 \
         model.embedding_noise_std=0.1 \
         model.L_skip_connection=true \
-        model.interaction_dim=2 \
+        model.interaction_dim=32 \
+        model.scale_dropout_prob=0.5 \
         model.skip_connection=False \
         training.loss_terms.parameter_embedding_l2=0 \
         training.rollout.enabled=True \
@@ -140,7 +141,7 @@ run_linear_continuous() {
         +experiment_name=growing_cells_dino \
         +embedding=dino_sp \
         model.L_dropout_prob=0 \
-        training.n_epochs=80
+        training.n_epochs=150
 }
 
 ##############################################################################
@@ -255,7 +256,7 @@ run_scale_only() {
         training.loss_terms.shape_mse=0 \
         training.loss_terms.velocity_mse=0 \
         training.loss_terms.parameter_embedding_l2=0 \
-        training.n_epochs=80 \
+        training.n_epochs=150 \
         model.seed=range\(0,200,10\)
 }
 
@@ -271,7 +272,6 @@ run_combined_params() {
         +embedding=dino_sp \
         +ablation=full_no_history \
         model.embedding_dim=32 \
-        model.interaction_dim=32 \
         dataloader.batch_size=64 \
         dataloader.gpu_cache_memory=60GB \
         model.seed=range\(0,20\)
@@ -283,7 +283,6 @@ run_combined_params() {
         +embedding=dino_sp \
         +ablation=full_no_history \
         model.embedding_dim=32 \
-        model.interaction_dim=32 \
         dataloader.batch_size=64 \
         dataloader.gpu_cache_memory=60GB \
         model.seed=range\(0,20\)
@@ -319,9 +318,7 @@ run_grok_h64() {
         +experiment_name=osc_grok_param_count \
         +embedding=dino_sp \
         +ablation=full_velocity \
-        model.L_dropout_prob=0.3 \
         model.embedding_dim=3 \
-        model.hidden_dim=64 \
         training.n_epochs=200 \
         +training.embedding_snapshot_every=2 \
         +training.plot_every=0 \
@@ -337,7 +334,7 @@ run_grok_h64() {
 run_arch_sweep() {
     local axis_levels
     for axis_levels in hidden_dim=64,128,256,1024 \
-                       interaction_dim=4,8,16,32 \
+                       interaction_dim=2,4,8,16 \
                        embedding_dim=3,4,8,16; do
         python train.py -m \
             +experiment=more_osc_clusters \

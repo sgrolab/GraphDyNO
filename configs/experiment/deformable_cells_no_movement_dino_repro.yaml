@@ -40,7 +40,7 @@ training:
     velocity_mse: 1.0
     dino_mse: 1.0
     scale_mse: 1.0
-    parameter_embedding_l2: 1e-3
+    parameter_embedding_l2: 0
   rollout:
     enabled: true
     schedule:
