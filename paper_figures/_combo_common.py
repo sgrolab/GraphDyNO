@@ -82,6 +82,21 @@ def iqr_errorbar(x):
     return q1, q3
 
 
+def write_values_tsv(path, rows):
+    """Write figure numbers as a *.values.tsv for paper_figures/table_values.py.
+
+    rows: (key, val, lo, hi, note), values already formatted as the figure prints them
+    ("" for an unused lo / hi). Columns: key, val, lo, hi, sd, note (sd left empty).
+    """
+    import csv
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["key", "val", "lo", "hi", "sd", "note"])
+        for key, val, lo, hi, note in rows:
+            w.writerow([key, val, lo, hi, "", note])
+    print(f"Saved {path}")
+
+
 def kmeans_ari(emb, labels, k, standardize=False):
     x = StandardScaler().fit_transform(emb) if standardize else emb
     pred = KMeans(n_clusters=k, n_init=10, random_state=0).fit_predict(x)

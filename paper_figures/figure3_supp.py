@@ -1,7 +1,10 @@
 """Supplementary figure for figure3.
 
 Both rows are one H = 64 run (`run_training.sh grok-h64`), the same run and
-snapshots as figure3's row 2 (_grok_common):
+snapshots as figure3's row 2: the run nearest the median R^2_nl on figure3's
+panels d-f (figure3._pick_grok), or --grok-run. Each panel prints that run's own R^2 (full
+lambda), which also go to figure3_supp.values.tsv next to the output for table_values.py:
+  figure3_supp.{alpha,omega}.ep{40,200}_{lin,nl}
 Row 0: alpha and omega vs their best linear axis of the epoch-40 embedding.
 Row 1: the same for the epoch-200 embedding.
 """
@@ -16,9 +19,9 @@ import numpy as np
 import seaborn as sns
 from sklearn.linear_model import LinearRegression
 
-from figure3 import _projection_correlation
+from figure3 import _pick_grok, _projection_correlation, r2_rows, write_values_tsv
 from _ckpt_store import add_source_args, apply_source_args
-from _grok_common import EARLY, LATE, pick_snapshots
+from _grok_common import EARLY, LATE
 from _run_lookup import setup_mlflow_uri
 
 
@@ -43,7 +46,8 @@ def make_figure(grok_run_name=None,
     plt.rcParams["xtick.labelsize"] = 8
     plt.rcParams["ytick.labelsize"] = 8
 
-    snaps = pick_snapshots(grok_experiment, grok_run_name)
+    snaps, r2, grok_note = _pick_grok(grok_experiment, grok_run_name, early, late,
+                           extra_cells=[("alpha", early), ("omega", early)])
     print(f"run {snaps.run.info.run_name}, epochs {early} / {late}")
 
     osc_emb = snaps[early]
@@ -83,22 +87,22 @@ def make_figure(grok_run_name=None,
     _projection_correlation(ax_a, osc_alpha_proj, osc_alpha, r"$\alpha$",
                             axis_name=r"\hat{\alpha}\text{-axis}",
                             axis_label_color="black",
-                            text_loc="upper left", embedding=osc_emb)
+                            text_loc="upper left", r2=r2[("alpha", early)])
     ax_b = fig.add_subplot(gs[0, 1])
     _projection_correlation(ax_b, osc_omega_proj, osc_omega, r"$\omega$",
                             axis_name=r"\hat{\omega}\text{-axis}",
                             axis_label_color="black",
-                            text_loc="upper left", embedding=osc_emb)
+                            text_loc="upper left", r2=r2[("omega", early)])
     ax_c = fig.add_subplot(gs[1, 0])
     _projection_correlation(ax_c, grok_alpha_proj, grok_alpha, r"$\alpha$",
                             axis_name=r"\hat{\alpha}\text{-axis}",
                             axis_label_color="black",
-                            text_loc="upper left", embedding=grok_emb)
+                            text_loc="upper left", r2=r2[("alpha", late)])
     ax_d = fig.add_subplot(gs[1, 1])
     _projection_correlation(ax_d, grok_omega_proj, grok_omega, r"$\omega$",
                             axis_name=r"\hat{\omega}\text{-axis}",
                             axis_label_color="black",
-                            text_loc="upper left", embedding=grok_emb)
+                            text_loc="upper left", r2=r2[("omega", late)])
 
     axes_grid = [(ax_a, ax_b), (ax_c, ax_d)]
     labels_grid = [("a", "b"), ("c", "d")]
@@ -120,6 +124,13 @@ def make_figure(grok_run_name=None,
     print(f"Saved {output_path}")
     print(f"Saved {svg_path}")
     print(f"Saved {pdf_path}")
+
+    rows = []
+    for (target, epoch), panel in ((("alpha", early), "a"), (("omega", early), "b"),
+                                   (("alpha", late), "c"), (("omega", late), "d")):
+        rows += r2_rows(f"figure3_supp.{target}.ep{epoch}", r2[(target, epoch)],
+                        f"Fig S{panel} {target} from lambda at epoch {epoch}, {grok_note}")
+    write_values_tsv(output_path.with_name("figure3_supp.values.tsv"), rows)
     return fig
 
 
@@ -128,7 +139,7 @@ def _parse_args():
     p.add_argument("--grok-experiment", default=None,
                    help="H = 64 experiment (default: grok_h64 in experiments.yaml)")
     p.add_argument("--grok-run", default=None,
-                   help="Explicit MLflow run name (default: grok_h64.figure_seed).")
+                   help="Explicit MLflow run name (default: the median run, as in figure3).")
     p.add_argument("--early", type=int, default=EARLY, help="snapshot epoch for row 0")
     p.add_argument("--late", type=int, default=LATE, help="snapshot epoch for row 1")
     p.add_argument("--output", default="./figures/figure3_supp.png")

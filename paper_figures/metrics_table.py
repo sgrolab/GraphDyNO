@@ -129,15 +129,36 @@ def _load_all_runs():
     return pd.DataFrame(rows)
 
 
+#: Table-only display names, as in main_neurips.tex (data keeps the short labels).
+TABLE_ENCODER_LABELS = {"DINO": "DINOv3"}
+TABLE_DATASET_LABELS = {"oscillating": "Oscillatory Growth"}
+
+
 def emit_table(df):
+    """The full tab:clustering_metrics table (environment, caption, label)."""
     encoders = [fig4.EMBEDDING_LABELS[e] for e in ENCODERS]
     n_cols = 1 + len(encoders)
+    n_runs = sorted(df.groupby(["dataset", "encoder"]).size().unique())
+    n_txt = str(n_runs[0]) if len(n_runs) == 1 else f"{n_runs[0]}--{n_runs[-1]}"
 
     lines = [
         TEX_IQR_DEFS,
+        r"\begin{table}",
+        r"    \caption{Recovery metrics of $\boldsymbol{\lambda}$ across encoders on the "
+        r"\emph{full} model variant for the oscillation, membrane stiffness, and differential "
+        r"adhesion cases. Neighbor consistency (NC) is reported for all results. The adjusted "
+        r"Rand index (ARI) and normalized mutual information (NMI) are computed with k-means "
+        r"(km) using the known number of clusters and HDBSCAN (hdb) for a completely "
+        r"unsupervised baseline.  Points labeled as noise by HDBSCAN are excluded before "
+        r"computing ARI and NMI; entries marked ``--'' indicate that HDBSCAN assigned all or "
+        r"nearly all points to noise, producing no valid clusters. Values are median [IQR] "
+        r"across " + n_txt + r" runs.}",
+        r"    \label{tab:clustering_metrics}",
+        r"    \centering",
+        r"  \setlength{\tabcolsep}{4.5pt}",
         r"\begin{tabular}{l" + "c" * len(encoders) + "}",
         r"\toprule",
-        "Metric & " + " & ".join(encoders) + r" \\",
+        "Metric & " + " & ".join(TABLE_ENCODER_LABELS.get(e, e) for e in encoders) + r" \\",
         r"\midrule",
     ]
 
@@ -146,16 +167,22 @@ def emit_table(df):
             lines.append(r"\midrule")
         lines.append(
             r"\multicolumn{" + str(n_cols) + r"}{l}{\textit{"
-            + ds_label.capitalize() + r"}} \\")
+            + TABLE_DATASET_LABELS.get(ds_label, ds_label.capitalize()) + r"}} \\")
 
         sub = df[df["dataset"] == ds_label]
         for m, header in METRICS:
             cells = [header]
             for enc in encoders:
-                cells.append(tex_iqr(sub[sub["encoder"] == enc][m]))
+                vals = sub[sub["encoder"] == enc][m]
+                k = int(vals.notna().sum())
+                if 0 < k < len(vals):
+                    # tex_iqr drops NaN runs; "--" only means every run failed.
+                    print(f"  !! {ds_label} {enc} {m}: median over {k}/{len(vals)} runs "
+                          f"(the rest have no valid clusters)")
+                cells.append(tex_iqr(vals))
             lines.append(" & ".join(cells) + r" \\")
 
-    lines += [r"\bottomrule", r"\end{tabular}"]
+    lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
     return "\n".join(lines)
 
 

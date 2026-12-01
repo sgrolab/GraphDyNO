@@ -172,22 +172,35 @@ def plot(key, spec, scored, save_dir):
     print(f"Saved {out} (+ .pdf)")
 
 
+#: Table-only display names, as in main_neurips.tex.
+TABLE_LABELS = {**LABELS, "dino": "DINOv3"}
+
+
 def emit_table(results):
-    """The tab:encoder tabular: one column per dataset, Cell-DINO and DINO rows."""
+    """The full tab:encoder table: one column per dataset, Cell-DINO and DINOv3 rows."""
     cols = [col for _, col, _, _ in DATASETS]
+    n_runs = sorted({len(results[key].get(enc, []))
+                     for key, *_ in DATASETS for enc in TABLE_ENCODERS})
+    n_txt = str(n_runs[0]) if len(n_runs) == 1 else f"{n_runs[0]}--{n_runs[-1]}"
     lines = [
         TEX_IQR_DEFS,
-        r"\begin{tabular}{l" + "c" * len(cols) + "}",
-        r"\toprule",
-        "Encoder & " + " & ".join(cols) + r" \\",
-        r"\midrule",
+        r"\begin{table}[ht]",
+        r"  \caption{Parameter recovery is possible with other foundation model encoders.  "
+        r"$k$-means ARI (median [IQR] over " + n_txt + r" seeds) for the oscillation, "
+        r"membrane stiffness, and differential adhesion cases.}",
+        r"  \label{tab:encoder}",
+        r"  \centering",
+        r"  \begin{tabular}{l" + "c" * len(cols) + "}",
+        r"    \toprule",
+        "    Encoder & " + " & ".join(cols) + r" \\",
+        r"    \midrule",
     ]
     for enc in TABLE_ENCODERS:
-        cells = [LABELS[enc]]
+        cells = [TABLE_LABELS[enc]]
         for key, *_ in DATASETS:
             cells.append(tex_iqr([s["ari"] for s in results[key].get(enc, [])]))
-        lines.append(" & ".join(cells) + r" \\")
-    lines += [r"\bottomrule", r"\end{tabular}"]
+        lines.append("    " + " & ".join(cells) + r" \\")
+    lines += [r"    \bottomrule", r"  \end{tabular}", r"\end{table}"]
     return "\n".join(lines)
 
 

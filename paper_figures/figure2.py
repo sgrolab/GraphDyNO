@@ -10,6 +10,7 @@ the training cache on first use. --training-data rolls out on a training
 trajectory instead.
 """
 import argparse
+import csv
 import os
 import sys
 from pathlib import Path
@@ -332,6 +333,32 @@ def compute_position_error_curve(history, trajectory_data, start_timestep):
         a, b, c, d = _per_step_quartiles(per_cell)
         q0.append(a); q25.append(b); q50.append(c); q75.append(d)
     return np.array(q0), np.array(q25), np.array(q50), np.array(q75)
+
+
+def write_values_tsv(path, n_steps, iou, pos, source):
+    """Write the panel d/e numbers the text cites, for paper_figures/table_values.py.
+
+    iou and pos are the (q25, q50, q75) curves over steps 1..n_steps. The file is a
+    *.values.tsv (key, val, lo, hi, sd, note); pass its folder to table_values.py.
+      figure2.n_steps                     rollout length
+      figure2.{iou,pos_err}.{start,end}   step 1 (the first prediction) and step n_steps:
+                                          val = median over cells, lo / hi = 25th / 75th percentile
+    Shape IoU prints with 2 decimals, position error (% of GT displacement) with 1.
+    """
+    rows = [("figure2.n_steps", str(n_steps), "", "", "rollout steps")]
+    for name, (q25, q50, q75), fmt, what in (
+            ("iou", iou, "{:.2f}", "Fig 2e shape IoU"),
+            ("pos_err", pos, "{:.1f}", "Fig 2d position error (% of GT displacement)")):
+        for when, i, t in (("start", 0, 1), ("end", -1, n_steps)):
+            rows.append((f"figure2.{name}.{when}", fmt.format(q50[i]), fmt.format(q25[i]),
+                         fmt.format(q75[i]),
+                         f"{what} at t={t}, median [q25, q75] over cells; {source}"))
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["key", "val", "lo", "hi", "sd", "note"])
+        for key, val, lo, hi, note in rows:
+            w.writerow([key, val, lo, hi, "", note])
+    print(f"Saved {path}")
 
 
 def make_pastel_discrete(values):
@@ -750,6 +777,11 @@ def make_figure(run_name, n_steps, trajectory_index, start_timestep,
     pdf_path = output_path.with_suffix(".pdf")
     fig.savefig(pdf_path, bbox_inches="tight")
     print(f"Saved {pdf_path}")
+    data_src = (f"held-out seed {heldout_seed_offset}" if heldout_seed_offset is not None
+                else f"training trajectory {trajectory_index}")
+    write_values_tsv(output_path.with_suffix(".values.tsv"), n_steps,
+                     iou=(iou_q25, iou_q50, iou_q75), pos=(pos_q25, pos_q50, pos_q75),
+                     source=f"run {save_path}, {data_src}")
 
     pred_cells = pred_channeled.cpu().numpy()
     gt_cells = gt_channeled.cpu().numpy()

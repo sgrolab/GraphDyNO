@@ -59,17 +59,38 @@ def _format_loss_column(pairs, decimals=2):
     return out
 
 
+#: Table-only display names, as in main_neurips.tex (CONDITIONS keeps "DINO").
+TABLE_ENCODER_LABELS = {"DINO": "DINOv3"}
+TABLE_DATASET_LABELS = {"oscillating": "Oscillatory growth"}
+
+
 def _loss_table(df):
-    """Single combined table; each dataset becomes a sub-section with a
-    centered italic header row plus its own column-multiplier row.
+    """The full tab:loss_full table (environment, caption, label); each dataset
+    becomes a sub-section with a centered italic header row plus its own
+    column-multiplier row.
     """
     cols_meta = [(k, lab) for k, lab in DISPLAY_COMPONENTS
                  if df[k].notna().any()]
     cols_meta.append(("val_total", "Total"))
     n_total_cols = 2 + len(cols_meta)
+    n_runs = sorted({len(_subset(df, ds, enc, abl))
+                     for ds, *_ in DATASETS for enc, abl in CONDITIONS})
+    n_txt = str(n_runs[0]) if len(n_runs) == 1 else f"{n_runs[0]}--{n_runs[-1]}"
 
     cols_spec = "ll" + "c" * len(cols_meta)
-    lines = [r"\begin{tabular}{" + cols_spec + "}", r"\toprule"]
+    lines = [
+        r"\begin{table}[ht]",
+        r"    \caption{Per-component validation losses across all encoder and ablation "
+        r"combinations. Velocity, scale, and total losses (excluding shape) are reported per "
+        r"physical condition, with a single column-wise exponent applied to each metric. The "
+        r"shape loss $\mathcal{L}_{\mathbf{L}}$ is omitted for Conv and Fourier because the "
+        r"values do not have the same scale as DINOv3. Values are mean $\pm$ standard "
+        r"deviation across " + n_txt + r" runs.}",
+        r"    \label{tab:loss_full}",
+        r"    \centering",
+        r"\begin{tabular}{" + cols_spec + "}",
+        r"\toprule",
+    ]
     lines.append("Encoder & Ablation & "
                  + " & ".join(lab for _, lab in cols_meta) + r" \\")
     lines.append(r"\midrule")
@@ -99,7 +120,8 @@ def _loss_table(df):
                      for k, _ in cols_meta}
 
         # Italic dataset section header in the first cell.
-        lines.append(r"\textit{" + ds_label.capitalize() + r"} & \\")
+        lines.append(r"\textit{" + TABLE_DATASET_LABELS.get(ds_label, ds_label.capitalize())
+                     + r"} & \\")
         # Per-section exponent row.
         lines.append(
             "& & "
@@ -110,13 +132,14 @@ def _loss_table(df):
 
         last_enc = None
         for i, (enc, abl) in enumerate(CONDITIONS):
-            cells = [enc if enc != last_enc else "", abl.capitalize()]
+            cells = [TABLE_ENCODER_LABELS.get(enc, enc) if enc != last_enc else "",
+                     abl.capitalize()]
             last_enc = enc
             for k, _ in cols_meta:
                 cells.append(formatted[k][i])
             lines.append(" & ".join(cells) + r" \\")
 
-    lines += [r"\bottomrule", r"\end{tabular}"]
+    lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
     return "\n".join(lines)
 
 

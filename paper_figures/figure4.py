@@ -13,6 +13,13 @@ Layout (4 rows):
               comparing the three full models: median bar, IQR whiskers.
 
 Rendered natively in matplotlib so the output is fully vector.
+
+The numbers the figure shows also go to figure4.values.tsv in --save-dir, for
+table_values.py (dataset osc / mem / adh, encoder dino / conv / fourier):
+    figure4.<ds>.<enc>.ari         bar (j-l): median ARI, lo / hi = Q1 / Q3 over seeds
+    figure4.<ds>.<enc>.n           seeds in that bar
+    figure4.<ds>.<enc>.shown_ari   ARI printed in the scatter panel (a-i)
+    figure4.<ds>.<enc>.shown_seed  model.seed drawn in that panel
 """
 
 import argparse
@@ -30,7 +37,7 @@ from sklearn.metrics import adjusted_rand_score
 
 ROOT = Path(__file__).resolve().parents[1]
 from _ckpt_store import add_source_args, apply_source_args, ckpt_root  # noqa: E402
-from _combo_common import iqr_errorbar  # noqa: E402
+from _combo_common import _num, iqr_errorbar, quartiles, write_values_tsv  # noqa: E402
 from _run_lookup import (load_emb_meta, load_experiments_yaml,  # noqa: E402
                          search_runs, setup_mlflow_uri)
 
@@ -57,21 +64,24 @@ SPECS = [
          primary="area_fluct_amps",
          colorbar_label=r"$\alpha$",
          palette_slice=_CB[2:10],
-         row_label="osc. growth"),
+         row_label="osc. growth",
+         slug="osc"),
     dict(experiment=_EXPERIMENTS_CFG.get("membrane_stiffness", "membrane_stiffness_clusters"),
          filters={},
          primary="kls",
          colorbar_label=r"$k_\ell$",
          colorbar_tick_override=[r"$10^3$", r"$10^6$"],
          palette_slice=_CB[0:2],
-         row_label="membrane stiffness"),
+         row_label="membrane stiffness",
+         slug="mem"),
     dict(experiment=_EXPERIMENTS_CFG.get("adhesion", "diff_adhesion_ablations"),
          filters={},
          primary="khs",
          colorbar_label=r"$k_h$",
          palette_slice=_CB[6:8],
          colorbar_tick_override=[r"$1\times 10^4$", r"$5\times 10^4$"],
-         row_label="adhesion"),
+         row_label="adhesion",
+         slug="adh"),
 ]
 
 
@@ -191,35 +201,37 @@ def _build_spec_data(spec):
                 seed_ids[e].append(str(r.data.params.get("model.seed")))
 
     pins = _CKPT_MEDIAN_SEEDS.get(spec["experiment"], {}) if ckpt_root() is not None else {}
-    chosen_per_emb = {}
+    chosen_per_emb, scatter_seed = {}, {}
     for e, seeds in seeds_per_emb.items():
         if not seeds:
             continue
         # With an even number of seeds the median falls between the two middle
         # seeds; take the lower one so the panel never looks better than the median.
         order = np.argsort([s[0] for s in seeds], kind="stable")
-        chosen_per_emb[e] = seeds[order[(len(seeds) - 1) // 2]]
+        k = order[(len(seeds) - 1) // 2]
         pin = str(pins.get(e))
         if pin in seed_ids[e]:
-            pinned = seeds[seed_ids[e].index(pin)]
-            if pinned[0] == chosen_per_emb[e][0]:
-                chosen_per_emb[e] = pinned
+            k_pin = seed_ids[e].index(pin)
+            if seeds[k_pin][0] == seeds[k][0]:
+                k = k_pin
             else:
                 print(f"  [{spec['experiment']}] pinned {e} seed {pin} does not tie "
                       f"the median ARI; using the median seed")
+        chosen_per_emb[e] = seeds[k]
+        scatter_seed[e] = seed_ids[e][k]
 
     scatter_cache = {e: (emb_n, vals) for e, (_, emb_n, vals) in chosen_per_emb.items()}
     scatter_ari = {e: ari for e, (ari, _, _) in chosen_per_emb.items()}
 
     df = pd.DataFrame(rows)
     if df.empty:
-        return scatter_cache, df, scatter_ari
+        return scatter_cache, df, scatter_ari, scatter_seed
     df["embedding"] = pd.Categorical(df["embedding"],
                                      categories=EMBEDDINGS, ordered=True)
     df["embedding_label"] = pd.Categorical(
         df["embedding_label"],
         categories=[EMBEDDING_LABELS[e] for e in EMBEDDINGS], ordered=True)
-    return scatter_cache, df, scatter_ari
+    return scatter_cache, df, scatter_ari, scatter_seed
 
 
 def draw_scatter_row(fig, row_slot, scatter_cache, df, colorbar_label,
@@ -371,15 +383,15 @@ def main():
 
     payloads = []
     for spec in SPECS:
-        scatter_cache, df, scatter_ari = _build_spec_data(spec)
+        scatter_cache, df, scatter_ari, scatter_seed = _build_spec_data(spec)
         n_by = df.groupby("embedding", observed=True).size().to_dict() if not df.empty else {}
         shown_ari = {e: f"{v:.3f}" for e, v in scatter_ari.items()}
         print(f"[{spec['experiment']}] per-embedding seeds: {n_by}  "
-              f"median-seed ARI: {shown_ari}")
+              f"median-seed ARI: {shown_ari}  seeds shown: {scatter_seed}")
         if df.empty and not scatter_cache:
             print(f"  [{spec['experiment']}] no matching runs — dropping row.")
             continue
-        payloads.append((spec, scatter_cache, df, scatter_ari))
+        payloads.append((spec, scatter_cache, df, scatter_ari, scatter_seed))
 
     if not payloads:
         raise SystemExit("No experiments with matching runs were found; "
@@ -396,7 +408,7 @@ def main():
     # or lower if an IQR whisker dips below that.
     ari_ymin = float(np.nanmin([-0.05] + [
         iqr_errorbar(g)[0]
-        for _, _, df, _ in payloads if not df.empty
+        for _, _, df, _, _ in payloads if not df.empty
         for _, g in df.groupby("embedding", observed=True)["ARI"]]))
 
     # Row heights in inches. The bar row keeps the inches per ARI unit it had
@@ -440,7 +452,7 @@ def main():
 
     scatter_letters = [("a", "b", "c"), ("d", "e", "f"), ("g", "h", "i")][:len(payloads)]
     left_axes = []
-    for i, (spec, scatter_cache, df, scatter_ari) in enumerate(payloads):
+    for i, (spec, scatter_cache, df, scatter_ari, _) in enumerate(payloads):
         row_axes = draw_scatter_row(
             fig, scatter_block[i], scatter_cache, df,
             colorbar_label=spec["colorbar_label"],
@@ -455,7 +467,7 @@ def main():
     chance_levels = []
     dfs = []
     specs_for_ari = []
-    for spec, scatter_cache, df, _ari in payloads:
+    for spec, scatter_cache, df, _ari, _seed in payloads:
         chance_levels.append(0.0)
         dfs.append(df)
         specs_for_ari.append(spec)
@@ -484,6 +496,33 @@ def main():
     out_pdf = save_dir / "figure4v2.pdf"
     fig.savefig(out_pdf)
     print(f"saved {out_pdf}")
+    write_values_tsv(save_dir / "figure4.values.tsv",
+                     _values_rows(payloads, scatter_letters, bar_letters))
+
+
+def _values_rows(payloads, scatter_letters, bar_letters):
+    """figure4.values.tsv rows (key, val, lo, hi, note), 2 decimals as the figure prints."""
+    rows = []
+    for i, (spec, _, df, scatter_ari, scatter_seed) in enumerate(payloads):
+        for j, e in enumerate(EMBEDDINGS):
+            key = f"figure4.{spec['slug']}.{e}"
+            what = f"{spec['experiment']}, {EMBEDDING_LABELS[e]}"
+            aris = df.loc[df["embedding"] == e, "ARI"].to_numpy(float) if not df.empty else []
+            n = int(np.isfinite(aris).sum())
+            if n:
+                q1, md, q3 = quartiles(aris)
+                rows.append((f"{key}.ari", _num(md, 2), _num(q1, 2), _num(q3, 2),
+                             f"Fig 4{bar_letters[i]} bar: k-means ARI median [Q1, Q3] over "
+                             f"{n} seeds, {what}"))
+                rows.append((f"{key}.n", str(n), "", "",
+                             f"seeds in the Fig 4{bar_letters[i]} bar, {what}"))
+            if e in scatter_ari:
+                letter = scatter_letters[i][j]
+                rows.append((f"{key}.shown_ari", _num(scatter_ari[e], 2), "", "",
+                             f"Fig 4{letter} ARI of the drawn (median-ARI) seed, {what}"))
+                rows.append((f"{key}.shown_seed", scatter_seed[e], "", "",
+                             f"Fig 4{letter} drawn seed (model.seed), {what}"))
+    return rows
 
 
 def _parse_args():

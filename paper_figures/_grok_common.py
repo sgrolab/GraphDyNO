@@ -1,5 +1,7 @@
 """Per-epoch embedding snapshots of the H = 64 oscillation runs, shared by
-figure3.py (row 2), figure3_supp.py and grok_recovery_table.py.
+figure3.py (row 2), figure3_supp.py and grok_recovery_table.py. figure3.py scores
+every run (score_runs) to draw the median one (median_index);
+figure3_supp.py draws the same run.
 
 The runs come from `run_training.sh grok-h64`, which saves the parameter
 embedding every 2 epochs. Each figure and table reads two snapshots of the same
@@ -100,21 +102,28 @@ def find_runs(experiment=None, param_filters=None):
     return runs
 
 
-def pick_snapshots(experiment=None, run_name=None):
-    """Snapshots of the run a single-run figure draws: `run_name` if given,
-    else `figure_seed` in experiments.yaml, else the lowest model.seed.
-    (These runs log no best_val_loss to select by.)
+def score_runs(runs, cells, r2_fn):
+    """Load every run's snapshots and score them on `cells` = [(target, epoch), ...].
+
+    `r2_fn(embedding, target) -> (R^2_lin, R^2_nl)` is figure3._compute_lin_nl_r2, the function
+    grok_recovery_table.py tabulates, so these are that table's per-run numbers.
+    Returns (snaps, scores): snaps[i] is runs[i]'s Snapshots, scores[cell] an (n_runs, 2) array.
     """
-    runs = find_runs(experiment)
-    if run_name is None:
-        seed = GROK_CFG.get("figure_seed")
-        if seed is None:
-            return Snapshots(runs[0])
-        for r in runs:
-            if str(r.data.params.get("model.seed")) == str(seed):
-                return Snapshots(r)
-        raise SystemExit(f"no matched run has model.seed {seed} (grok_h64.figure_seed)")
-    for r in runs:
-        if r.info.run_name == run_name:
-            return Snapshots(r)
-    raise SystemExit(f"--grok-run {run_name!r} is not among the matched runs")
+    snaps = [Snapshots(r) for r in runs]
+    scores = {(t, e): np.array([r2_fn(s[e], s.targets[t]) for s in snaps]) for t, e in cells}
+    return snaps, scores
+
+
+def median_index(scores):
+    """Index of the run nearest the median on every cell's R^2_nl.
+
+    Rank the runs on each cell; pick the smallest summed |rank - middle rank|. Ties go to the
+    smallest summed |R^2_nl - median|, then to the first (lowest-seed) run.
+    """
+    n = len(next(iter(scores.values())))
+    rank_dist, value_dist = np.zeros(n), np.zeros(n)
+    for v in scores.values():
+        nl = v[:, 1]
+        rank_dist += np.abs(np.argsort(np.argsort(nl)) + 1 - (n + 1) / 2)
+        value_dist += np.abs(nl - np.median(nl))
+    return min(range(n), key=lambda i: (rank_dist[i], value_dist[i], i))

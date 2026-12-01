@@ -73,4 +73,3 @@ grok_h64:
     training.rollout.schedule: "[[0, 1], [40, 2], [80, 4]]"
   early_epoch: 40
   late_epoch: 200
-  figure_seed: 40

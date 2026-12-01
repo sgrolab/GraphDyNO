@@ -55,6 +55,7 @@ SPECS = [
         colorbar_label=r"$\alpha$",
         palette_slice=_CB[2:10],
         panel_title="Osc. growth",
+        table_label="Oscillatory growth",
         bar_label="Osc.",
     ),
     dict(
@@ -64,6 +65,7 @@ SPECS = [
         colorbar_tick_override=[r"$10^3$", r"$10^6$"],
         palette_slice=_CB[0:2],
         panel_title="Membrane stiffness",
+        table_label="Membrane stiffness",
         bar_label="Stiffness",
     ),
     dict(
@@ -73,6 +75,7 @@ SPECS = [
         colorbar_tick_override=[r"$1\times 10^4$", r"$5\times 10^4$"],
         palette_slice=_CB[6:8],
         panel_title="Differential adhesion",
+        table_label="Differential adhesion",
         bar_label="Adhesion",
     ),
 ]
@@ -317,22 +320,37 @@ def main():
                 ]
             )
 
-    # Print full LaTeX metrics table (median [IQR] across runs)
-    metric_headers = " & ".join(METRIC_LABELS[m] for m in METRIC_KEYS)
-    col_spec = "l" + "c" * len(METRIC_KEYS)
+    # Print full LaTeX metrics table (median [IQR] across runs), laid out as
+    # tab:scale_only_metrics: one row per metric, one column per dataset.
+    n_runs = sorted({len(df) for _, _, df in payloads})
+    n_txt = str(n_runs[0]) if len(n_runs) == 1 else f"{n_runs[0]}--{n_runs[-1]}"
+    # tex_iqr drops NaN runs, so a cell with some HDBSCAN failures is a median
+    # over fewer runs than the caption states; "--" only means every run failed.
+    for spec, _, df in payloads:
+        for m in METRIC_KEYS:
+            k = int(df[m].notna().sum())
+            if 0 < k < len(df):
+                print(f"  !! {spec['table_label']} {m}: median over {k}/{len(df)} runs "
+                      f"(the rest have no valid clusters)")
+    col_spec = "l" + "c" * len(payloads)
     lines = [
         TEX_IQR_DEFS,
+        r"\begin{table}[h]",
+        r"  \caption{Clustering metrics for the scale-only ablation. Metrics are defined in "
+        r"Appendix~\ref{app:clustering}. Values are median [IQR] across " + n_txt + r" runs. "
+        r"Entries marked ``--'' indicate that HDBSCAN assigned all points to noise.}",
+        r"  \label{tab:scale_only_metrics}",
+        r"  \centering",
+        r"\setlength{\tabcolsep}{4pt}%",
         r"\begin{tabular}{" + col_spec + "}",
         r"\toprule",
-        "Dataset & " + metric_headers + r" \\",
+        "Metric & " + " & ".join(spec["table_label"] for spec, _, _ in payloads) + r" \\",
         r"\midrule",
     ]
-    for spec, chosen, df in payloads:
-        cells = [spec["panel_title"]]
-        for m in METRIC_KEYS:
-            cells.append(tex_iqr(df[m]))
+    for m in METRIC_KEYS:
+        cells = [METRIC_LABELS[m]] + [tex_iqr(df[m]) for _, _, df in payloads]
         lines.append(" & ".join(cells) + r" \\")
-    lines += [r"\bottomrule", r"\end{tabular}"]
+    lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
     table_tex = "\n".join(lines)
     print("\n% --- LaTeX table ---")
     print(table_tex)

@@ -5,8 +5,18 @@ Row 1: linear-growth case -- parameter embedding + PC0 axis, gamma vs PC0;
 Row 2: oscillatory case   -- one H = 64 run (`run_training.sh grok-h64`):
        its epoch-40 embedding snapshot coloured by alpha*omega, then its
        epoch-200 snapshot coloured by alpha and by omega (_grok_common).
+       Every matching run is scored on those three cells (alpha*omega @ 40,
+       alpha @ 200, omega @ 200) with the tab:grok_recovery function. The row
+       draws the run nearest the median on all three (median_index; --grok-run
+       overrides), and d-f print that run's own R^2 (full lambda: its row of the
+       grok_recovery_table.py per-run CSV).
+Every R^2 the figure prints (b, d, e, f) and the drawn grok seed also go to
+figure3.values.tsv next to the output, so table_values.py can make \\pv keys of them:
+  figure3.grok_seed, figure3.growth_{lin,nl},
+  figure3.alpha_omega.ep40_{lin,nl}, figure3.alpha.ep200_{lin,nl}, figure3.omega.ep200_{lin,nl}
 """
 import argparse
+import csv
 import sys
 from pathlib import Path
 
@@ -23,7 +33,7 @@ from sklearn.feature_selection import mutual_info_regression
 from graph_dyno.plotting.plot import load_run
 
 from _ckpt_store import add_source_args, apply_source_args, ckpt_root
-from _grok_common import EARLY, LATE, pick_snapshots
+from _grok_common import EARLY, LATE, find_runs, median_index, score_runs
 from _run_lookup import (  # noqa: E402  (importing from sibling after sys.path tweak)
     find_run_in_experiment,
     load_experiments_yaml,
@@ -83,6 +93,67 @@ def _compute_lin_nl_r2(embedding, hue_arr):
     return r2_lin, r2_nl
 
 
+def _pad_to_data(ax, bottom=0.05, top=0.05, side=0.05):
+    """Fit the limits to the scatter points, with margins as fractions of the axes."""
+    xy = np.vstack([np.asarray(c.get_offsets()) for c in ax.collections if len(c.get_offsets())])
+    (x0, y0), (x1, y1) = xy.min(axis=0), xy.max(axis=0)
+    w = (x1 - x0) / (1 - 2 * side)
+    h = (y1 - y0) / (1 - bottom - top)
+    ax.set_xlim(x0 - side * w, x1 + side * w)
+    ax.set_ylim(y0 - bottom * h, y1 + top * h)
+
+
+def _pick_grok(experiment, run_name, early, late, extra_cells=()):
+    """(snapshots of the drawn run, {cell: its (R^2_lin, R^2_nl)}, a note naming it).
+
+    Scores every matching run on the panel d/e/f cells (alpha*omega @ early, alpha @ late,
+    omega @ late). The drawn run is `run_name` if given, else the one nearest the median on
+    those three cells. `extra_cells` (figure3_supp's) are scored too, but never change
+    which run is drawn.
+    """
+    pick_cells = [("alpha_omega", early), ("alpha", late), ("omega", late)]
+    cells = pick_cells + [c for c in extra_cells if c not in pick_cells]
+    runs = find_runs(experiment)
+    snaps, scores = score_runs(runs, cells, _compute_lin_nl_r2)
+    names = [r.info.run_name for r in runs]
+    if run_name is None:
+        i = median_index({c: scores[c] for c in pick_cells})
+    elif run_name in names:
+        i = names.index(run_name)
+    else:
+        raise SystemExit(f"--grok-run {run_name!r} is not among the matched runs")
+    n = len(runs)
+    how = (f"nearest the median R2_nl on Fig 3 d-f over {n} runs" if run_name is None
+           else "--grok-run")
+    note = f"run {names[i]} ({how})"
+    print(f"oscillatory row: {note}")
+    for cell, v in scores.items():
+        rank = int(np.argsort(np.argsort(v[:, 1]))[i]) + 1
+        print(f"  {cell[0]} @ {cell[1]}: run R2_lin {v[i, 0]:.3f} R2_nl {v[i, 1]:.3f} "
+              f"(rank {rank}/{n}; median over runs {np.median(v[:, 0]):.3f} / "
+              f"{np.median(v[:, 1]):.3f})")
+    run_r2 = {cell: (float(v[i, 0]), float(v[i, 1])) for cell, v in scores.items()}
+    return snaps[i], run_r2, note
+
+
+def r2_rows(prefix, r2, what):
+    """values.tsv rows `<prefix>_lin`, `<prefix>_nl` for an (R^2_lin, R^2_nl) pair, printed
+    with 2 decimals as the panels print them."""
+    return [(f"{prefix}_lin", f"{r2[0]:.2f}", f"{what}, R2_lin (in-sample linear fit)"),
+            (f"{prefix}_nl", f"{r2[1]:.2f}", f"{what}, R2_nl (5-fold CV kernel ridge)")]
+
+
+def write_values_tsv(path, rows):
+    """Write (key, val, note) rows as a *.values.tsv for paper_figures/table_values.py
+    (columns key, val, lo, hi, sd, note; single-run numbers, so lo / hi / sd stay empty)."""
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["key", "val", "lo", "hi", "sd", "note"])
+        for key, val, note in rows:
+            w.writerow([key, val, "", "", "", note])
+    print(f"Saved {path}")
+
+
 def _truncate_cmap(name, start=0.25, stop=1.0, n=256):
     base = plt.get_cmap(name)
     return matplotlib.colors.LinearSegmentedColormap.from_list(
@@ -102,7 +173,8 @@ def _embedding_scatter(ax, embedding, hue_np, hue_label,
                        pca_axis=None, projection=None, line_color="magenta",
                        log_norm=False, plot_mi=False, log_mi=False, add_colorbar=True,
                        show_r2=False, colorbar_loc="bottom right", cmap="viridis",
-                       r2_loc="bottom left", fit_line=False):
+                       r2_loc="bottom left", fit_line=False, r2=None):
+    """r2: (R^2_lin, R^2_nl) to print when show_r2; None computes them on `embedding`."""
     embedding_full = np.asarray(embedding)
     if embedding_full.shape[1] > 2:
         embedding_2d = PCA(n_components=2).fit_transform(embedding_full)
@@ -151,7 +223,7 @@ def _embedding_scatter(ax, embedding, hue_np, hue_label,
         ax.set_ylabel(r"$\lambda_1$", rotation=0, labelpad=4)
 
     if show_r2:
-        r2_lin, r2_nl = _compute_lin_nl_r2(embedding_full, hue_np)
+        r2_lin, r2_nl = r2 if r2 is not None else _compute_lin_nl_r2(embedding_full, hue_np)
         tx, ty, va, ha = _R2_LOC_MAP.get(r2_loc, _R2_LOC_MAP["bottom left"])
         ax.text(tx, ty,
                 f"$R^2_\\mathrm{{lin}} = {r2_lin:.2f}$\n$R^2_\\mathrm{{nl}} = {r2_nl:.2f}$",
@@ -178,7 +250,9 @@ def _projection_correlation(ax, projection, hue_np, hue_label,
                             axis_name=r"PC_1",
                             scatter_color="#1c9d88", line_color="black",
                             axis_label_color="magenta", log_scale=False,
-                            text_loc="upper left", embedding=None):
+                            text_loc="upper left", embedding=None, r2=None):
+    """r2: (R^2_lin, R^2_nl) to print; None computes them on `embedding` (if given).
+    Returns the printed (R^2_lin, R^2_nl), or None when only the 1-D fit R^2 is printed."""
     sns.scatterplot(x=projection, y=hue_np, ax=ax, color=scatter_color, s=9)
     ax.set_xlabel(f"${axis_name}$ of $\\lambda$", color=axis_label_color, labelpad=2)
     ax.set_ylabel(hue_label, labelpad=2)
@@ -191,14 +265,14 @@ def _projection_correlation(ax, projection, hue_np, hue_label,
         x_fit = [projection.min(), projection.max()]
         ax.plot(x_fit, np.exp(p(x_fit)), dashes=[5, 2], linewidth=2, color=line_color)
         y_pred = p(projection)
-        r2 = 1 - np.sum((log_y - y_pred) ** 2) / np.sum((log_y - np.mean(log_y)) ** 2)
+        r2_fit = 1 - np.sum((log_y - y_pred) ** 2) / np.sum((log_y - np.mean(log_y)) ** 2)
     else:
         z = np.polyfit(projection, hue_np, 1)
         p = np.poly1d(z)
         x_fit = [projection.min(), projection.max()]
         ax.plot(x_fit, p(x_fit), dashes=[5, 2], linewidth=2, color=line_color)
         y_pred = p(projection)
-        r2 = 1 - np.sum((hue_np - y_pred) ** 2) / np.sum((hue_np - np.mean(hue_np)) ** 2)
+        r2_fit = 1 - np.sum((hue_np - y_pred) ** 2) / np.sum((hue_np - np.mean(hue_np)) ** 2)
         ax.set_ylim([hue_np.min() - 0.1, hue_np.max() + 0.1])
 
     loc_map = {
@@ -207,16 +281,17 @@ def _projection_correlation(ax, projection, hue_np, hue_label,
     }
     tx, ty = loc_map.get(text_loc, (0.02, 0.90))
     ha = "right" if "right" in text_loc else "left"
-    if embedding is not None:
-        r2_lin, r2_nl = _compute_lin_nl_r2(embedding, hue_np)
+    if embedding is not None or r2 is not None:
+        r2_lin, r2_nl = r2 if r2 is not None else _compute_lin_nl_r2(embedding, hue_np)
         ty_top = 0.98 if "upper" in text_loc else 0.02
         va = "top" if "upper" in text_loc else "bottom"
         ax.text(tx, ty_top,
                 f"$R^2_\\mathrm{{lin}} = {r2_lin:.2f}$\n$R^2_\\mathrm{{nl}} = {r2_nl:.2f}$",
                 transform=ax.transAxes, ha=ha, va=va, fontsize=6)
-    else:
-        ax.text(tx, ty, f"$R^2 = {r2:.2f}$",
-                transform=ax.transAxes, ha=ha, fontsize=6)
+        return r2_lin, r2_nl
+    ax.text(tx, ty, f"$R^2 = {r2_fit:.2f}$",
+            transform=ax.transAxes, ha=ha, fontsize=6)
+    return None
 
 
 def _kl_rate_scatter(ax, model):
@@ -287,8 +362,8 @@ def make_figure(growth_run_name=None,
     run_kl = _resolve_run(run_name=kl_run_name, experiment=kl_experiment,
                           tag_filters=kl_filters, use_last=True)
     model_kl = run_kl["model"]
-    snaps = pick_snapshots(grok_experiment, grok_run_name)
-    print(f"oscillatory row: {snaps.run.info.run_name}, epochs {early} / {late}")
+    snaps, grok_r2, grok_note = _pick_grok(grok_experiment, grok_run_name, early, late)
+    print(f"oscillatory row epochs: {early} / {late}")
 
     # ---- Growth case ----
     growth_embedding = model_growth.parameter_embedding.detach().cpu().numpy()
@@ -348,20 +423,30 @@ def make_figure(growth_run_name=None,
     ax_a = fig.add_subplot(gs[0, 0])
     _embedding_scatter(ax_a, growth_embedding, growth_rate, r"$\gamma$",
                        pca_axis=growth_pc_axis, projection=growth_pc_proj)
-    # One cell sits at λ0 ≈ 0.38, far right of the rest. Crop the x-range to
-    # the bulk and mark off-scale cells with an arrowhead on the right edge.
-    a_x_hi = 0.15
-    ax_a.set_xlim(-0.05, a_x_hi)
-    off_scale = growth_embedding[:, 0] > a_x_hi
-    ax_a.scatter(np.full(off_scale.sum(), a_x_hi), growth_embedding[off_scale, 1],
-                 c=growth_rate[off_scale], cmap="viridis",
-                 norm=plt.Normalize(growth_rate.min(), growth_rate.max()),
-                 marker=">", s=16, clip_on=False, zorder=4)
+    # A few cells sit far from the rest (λ0 ≈ 0.38 in the H = 64 run, on the right;
+    # λ0 ≈ -0.33 in the unified 150-epoch run, on the left: the embedding's sign is
+    # arbitrary). Crop the x-range to the bulk, at the outer Tukey fences
+    # (Q1 - 3 IQR, Q3 + 3 IQR) of λ0, on both sides, and mark off-scale cells with an
+    # arrowhead on that edge. (A fixed crop at 0.15 cut off 150/400 cells of the
+    # unified-config run.)
+    x0 = growth_embedding[:, 0]
+    q1, q3 = np.percentile(x0, [25, 75])
+    lo_fence, hi_fence = max(x0.min(), q1 - 3 * (q3 - q1)), min(x0.max(), q3 + 3 * (q3 - q1))
+    pad = 0.05 * (hi_fence - lo_fence)
+    a_x_lo, a_x_hi = lo_fence - pad, hi_fence + pad
+    ax_a.set_xlim(a_x_lo, a_x_hi)
+    norm_a = plt.Normalize(growth_rate.min(), growth_rate.max())
+    for edge, off_scale, marker in ((a_x_hi, x0 > a_x_hi, ">"), (a_x_lo, x0 < a_x_lo, "<")):
+        ax_a.scatter(np.full(off_scale.sum(), edge), growth_embedding[off_scale, 1],
+                     c=growth_rate[off_scale], cmap="viridis", norm=norm_a,
+                     marker=marker, s=16, clip_on=False, zorder=4)
+    print(f"panel a: λ0 shown in [{a_x_lo:.3f}, {a_x_hi:.3f}]; off-scale cells: "
+          f"{int((x0 < a_x_lo).sum())} left, {int((x0 > a_x_hi).sum())} right (of {len(x0)})")
 
     ax_b = fig.add_subplot(gs[0, 1])
-    _projection_correlation(ax_b, growth_pc_proj, growth_rate, r"$\gamma$",
-                            log_scale=False, text_loc="upper right",
-                            embedding=growth_embedding)
+    growth_r2 = _projection_correlation(ax_b, growth_pc_proj, growth_rate, r"$\gamma$",
+                                        log_scale=False, text_loc="upper right",
+                                        embedding=growth_embedding)
 
     ax_c = fig.add_subplot(gs[0, 2])
     _kl_rate_scatter(ax_c, model_kl)
@@ -371,15 +456,19 @@ def make_figure(growth_run_name=None,
     _embedding_scatter(ax_d, osc_embedding, alpha_omega, r"$\alpha\omega$",
                        # pca_axis=osc_pc_axis, projection=osc_pc_proj,
                        log_norm=False, log_mi=True, show_r2=True,
-                       r2_loc="bottom left")
-    ax_d.set_ylim(-0.2, 0.2)
-    ax_d.set_yticks([-0.2, 0, 0.2])
+                       r2_loc="bottom left", r2=grok_r2[("alpha_omega", early)])
+    # Fit to the data, with white space under the embedding for the R^2 text and
+    # colorbar (each ~0.3 of the panel height). A fixed y of ±0.2 fit the H = 64
+    # run but clips ~2/3 of the cells of an H = 512 run (PC2 ~ [-0.5, 1.2]).
+    ax_d.locator_params(axis="both", nbins=4)
+    _pad_to_data(ax_d, bottom=0.32)
     ax_d.set_ylabel(r"$PC_2$", labelpad=-2)
 
     ax_e = fig.add_subplot(gs[1, 1])
     _embedding_scatter(ax_e, osc_grok_embedding_2d, amplitude_grok, r"$\alpha$",
                        log_norm=False, show_r2=True, colorbar_loc="bottom right",
-                       cmap=_truncate_cmap("Blues", start=0.25))
+                       cmap=_truncate_cmap("Blues", start=0.25),
+                       r2=grok_r2[("alpha", late)])
     ax_e.set_xlabel(r"$PC_1$", labelpad=2)
     ax_e.set_ylabel(r"$PC_2$", labelpad=1, rotation="vertical")
     ax_e.locator_params(axis="both", nbins=3)
@@ -388,7 +477,8 @@ def make_figure(growth_run_name=None,
     ax_f = fig.add_subplot(gs[1, 2])
     _embedding_scatter(ax_f, osc_grok_embedding_2d, omega_grok, r"$\omega$",
                        log_norm=False, show_r2=True, colorbar_loc="bottom right",
-                       cmap=_truncate_cmap("Greens", start=0.25))
+                       cmap=_truncate_cmap("Greens", start=0.25),
+                       r2=grok_r2[("omega", late)])
     ax_f.set_xlabel(r"$PC_1$", labelpad=2)
     ax_f.set_ylabel(r"$PC_2$", labelpad=1, rotation="vertical")
     ax_f.locator_params(axis="both", nbins=3)
@@ -417,6 +507,16 @@ def make_figure(growth_run_name=None,
     print(f"Saved {output_path}")
     print(f"Saved {svg_path}")
     print(f"Saved {pdf_path}")
+
+    growth_src = growth_run_name or f"best run of {growth_experiment}"
+    rows = [("figure3.grok_seed", str(snaps.run.data.params.get("model.seed")),
+             f"Fig 3 d-f seed: {grok_note}")]
+    rows += r2_rows("figure3.growth", growth_r2, f"Fig 3b gamma from lambda, {growth_src}")
+    for target, epoch, panel in (("alpha_omega", early, "d"), ("alpha", late, "e"),
+                                 ("omega", late, "f")):
+        rows += r2_rows(f"figure3.{target}.ep{epoch}", grok_r2[(target, epoch)],
+                        f"Fig 3{panel} {target} from lambda at epoch {epoch}, {grok_note}")
+    write_values_tsv(output_path.with_name("figure3.values.tsv"), rows)
     return fig
 
 
@@ -432,7 +532,7 @@ def _parse_args():
     # Explicit run-name overrides for picking a specific seed/run.
     p.add_argument("--growth-run", default=None)
     p.add_argument("--grok-run", default=None,
-                   help="H = 64 run for row 2 (default: grok_h64.figure_seed)")
+                   help="H = 64 run for row 2 (default: the run nearest the median R^2_nl on panels d-f)")
     p.add_argument("--kl-run", default=None)
     p.add_argument("--early", type=int, default=EARLY, help="snapshot epoch for panel d")
     p.add_argument("--late", type=int, default=LATE, help="snapshot epoch for panels e, f")
