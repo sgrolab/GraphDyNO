@@ -402,7 +402,8 @@ def select(plan, rate):
 _FRAME_SALT = 0x5EAF12
 
 
-def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
+def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0,
+                  nest_rates=None):
     """Fill every kind's per-cell frame quota against ONE shared occupancy.
 
     The frame-granular counterpart of `select`, for `episodic: false`. Where
@@ -444,13 +445,28 @@ def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
         all candidates, the same argument `resolve_collisions` makes for its
         hash tiebreak.
 
-    Nesting across rates is NOT offered. Quota filling is a function of the
-    whole request, so a lower dose is not a subset of a higher one; the episodic
-    ladder keeps that property and this family does not need it (its arms are a
-    dose axis, not a nested population).
+    Nesting across rates is opt-in, via `nest_rates`. Quota filling is a
+    function of the whole request, so two independent calls at different rates
+    do not nest: a lower dose is not a subset of a higher one. With
+    `nest_rates` the greedy runs once at those rates — the REFERENCE draw, the
+    top of the ladder, the way the bank is the top of an episodic ladder — and
+    the level keeps, for each (kind, slot), the first `round(rate * T)` frames
+    in the order the reference ACCEPTED them. That gives
+
+      * **strict nesting** — every level drawn against the same reference is a
+        prefix of it per (kind, slot), so a lower dose is a subset of a higher
+        one, per kind and per cell;
+      * **exact per-slot balance** at every dose, wherever the reference
+        reached the level's quota;
+      * **MIN_EPISODE_GAP inherited** — a subset of gap-separated frames is
+        gap-separated;
+      * **one reference for every level** — the draw depends on `nest_rates`,
+        the plans and `level_seed` only, never on the level's own `rates`. A
+        level at `rates == nest_rates` is byte-identical to the un-nested call.
 
     Args:
-        plans: {kind: bank plan}, as `load_plan` returns.
+        plans: {kind: bank plan}, as `load_plan` returns. With `nest_rates`,
+            must hold every kind whose nest rate is > 0.
         rates: {kind: rate}. Kinds absent or <= 0 are skipped.
         level_seed: the LEVEL's `seg_ablation.seed`, mixed into the candidate
             ordering so that two levels differing only in seed draw a different
@@ -463,17 +479,45 @@ def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
 
             `level_seed=0` contributes nothing to the mix, so it reproduces the
             pre-existing artifacts bit-for-bit.
+        nest_rates: {kind: rate} of the reference draw, or None (the default:
+            un-nested, unchanged). When set, the greedy's kinds, quotas and
+            seed mix all come from `nest_rates`; `rates` only decides how much
+            of the reference each kind keeps. A kind may be 0 in `rates` and
+            still shape the reference. Raises if a kind with nest rate > 0 has
+            no plan, or if a rate exceeds its nest rate.
 
     Returns:
         (selected, shortfall) — `selected[kind]` is `(ep_idx, t)`, parallel
-        int64 arrays sorted by `(t, ep_idx)`; `shortfall[kind]` is
-        `{slot: n_taken}` for slots that could not reach the quota, either
-        because the bank strands them or because the other kinds crowded them
-        out. Slots with no banked frame at all are omitted, matching how
-        `infeasible_slots` already treats a cell the contact graph strands.
+        int64 arrays sorted by `(t, ep_idx)`, for every kind with rate > 0;
+        `shortfall[kind]` is `{slot: n_taken}` for slots that could not reach
+        the quota, either because the bank strands them or because the other
+        kinds crowded them out. Slots with no banked frame at all are omitted,
+        matching how `infeasible_slots` already treats a cell the contact graph
+        strands. Under `nest_rates` the quota is the level's own
+        `round(rate * T)`, so a slot is short only where the reference itself
+        took fewer frames than that.
     """
-    kinds = [k for k in sorted(plans) if float(rates.get(k, 0.0)) > 0]
-    if not kinds:
+    level_kinds = [k for k in sorted(plans) if float(rates.get(k, 0.0)) > 0]
+    if nest_rates is None:
+        kinds = level_kinds
+        greedy_rates = rates
+    else:
+        greedy_rates = {k: float(v) for k, v in nest_rates.items()
+                        if float(v) > 0}
+        missing = sorted(set(greedy_rates) - set(plans))
+        if missing:
+            raise ValueError(
+                f"nest_rates names {missing} but no plan was given for them; "
+                f"the reference draw needs every nest kind's plan, or it is a "
+                f"different draw")
+        for k, r in rates.items():
+            if float(r) > greedy_rates.get(k, 0.0) * (1 + 1e-9):
+                raise ValueError(
+                    f"level requests {k} at rate {float(r)} but nest_rates "
+                    f"holds {greedy_rates.get(k, 0.0)}; a nested level can "
+                    f"never exceed its reference")
+        kinds = sorted(greedy_rates)
+    if not level_kinds:
         return {}, {}
     T = int(plans[kinds[0]]["T"])
     N = int(plans[kinds[0]]["N"])
@@ -497,7 +541,7 @@ def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
         cp.append(np.asarray(p["partner"], dtype=np.int64)[ep])
     if not ck:
         return {k: (np.zeros(0, np.int64), np.zeros(0, np.int64))
-                for k in kinds}, {}
+                for k in level_kinds}, {}
     ck = np.concatenate(ck)
     cep = np.concatenate(cep)
     ct = np.concatenate(ct)
@@ -513,7 +557,7 @@ def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
     order = np.argsort(np.random.default_rng(seed).random(ct.size),
                        kind="stable")
 
-    quota = np.array([int(np.rint(float(rates[k]) * T)) for k in kinds],
+    quota = np.array([int(np.rint(float(greedy_rates[k]) * T)) for k in kinds],
                      dtype=np.int64)
     taken = np.zeros((len(kinds), N), dtype=np.int64)
     # Slot-major and offset by `gap`: accepting t marks [t, t + 2*gap + 1),
@@ -521,10 +565,13 @@ def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
     # `occ[slot, t + gap]`.
     occ = np.zeros((N, T + 2 * gap), dtype=bool)
     keep = np.zeros(ct.size, dtype=bool)
+    # Acceptance order of each kept candidate: what a nested level truncates.
+    acc_rank = np.full(ct.size, -1, dtype=np.int64)
 
     ck_l, ct_l, cs_l, cp_l = (ck.tolist(), ct.tolist(), cs.tolist(),
                               cp.tolist())
     span = 2 * gap + 1
+    n_acc = 0
     for idx in order.tolist():
         ki = ck_l[idx]
         s = cs_l[idx]
@@ -539,19 +586,38 @@ def select_frames(plans, rates, *, gap=MIN_EPISODE_GAP, level_seed=0):
             occ[pr, t:t + span] = True
         taken[ki, s] += 1
         keep[idx] = True
+        acc_rank[idx] = n_acc
+        n_acc += 1
 
     selected, shortfall = {}, {}
     for ki, kind in enumerate(kinds):
+        if kind not in level_kinds:
+            continue                 # shaped the reference, selects nothing
         m = keep & (ck == ki)
         ep_out, t_out = cep[m], ct[m]
+        want = int(quota[ki])
+        n_taken = taken[ki]
+        if nest_rates is not None:
+            # Keep the first `want` accepted frames of each slot: a prefix of
+            # the reference per (kind, slot), hence nested across levels.
+            want = int(np.rint(float(rates[kind]) * T))
+            s_out = cs[m]
+            o = np.lexsort((acc_rank[m], s_out))
+            s_sorted = s_out[o]
+            pos = (np.arange(s_sorted.size)
+                   - np.searchsorted(s_sorted, s_sorted, side="left"))
+            sub = np.zeros(s_out.size, dtype=bool)
+            sub[o[pos < want]] = True
+            ep_out, t_out = ep_out[sub], t_out[sub]
+            n_taken = np.minimum(n_taken, want)
         o = np.lexsort((ep_out, t_out))
         selected[kind] = (ep_out[o], t_out[o])
         # A slot with no candidate at all is stranded, not short — the same
         # distinction `plan_bank` already draws with `infeasible_slots`.
         has_cand = np.bincount(cs[ck == ki], minlength=N) > 0
-        short = np.flatnonzero(has_cand & (taken[ki] < quota[ki]))
+        short = np.flatnonzero(has_cand & (n_taken < want))
         if short.size:
-            shortfall[kind] = {int(s): int(taken[ki, s]) for s in short}
+            shortfall[kind] = {int(s): int(n_taken[s]) for s in short}
     return selected, shortfall
 
 

@@ -13,12 +13,17 @@ augmentation:
 
 seg_ablation:
   enabled: true
-  seed: ${model.seed}
+  # One placement for every training seed, and nested doses: each joint level
+  # keeps a per-(kind, slot) prefix of ONE reference draw at joint_10pct's
+  # rates, so joint_1pct < 2pct < 5pct < 10pct per kind and per cell (see
+  # seg_ablation/bank.py:select_frames).
+  seed: 0
   bank: ladder_v1
   episodic: false
   strict_balance: true
   max_episode_len: 200
   centroid_noise_sigma_rel: 0.0
+  nest_rates: {partial: 0.025, scale: 0.025, miss: 0.025, merge: 0.0125}
   kinds:
     partial: {rate: 0.0125, mean_len: 8, area_frac_min: 0.55, area_frac_max: 0.85}
     scale:   {rate: 0.0125, mean_len: 8, delta_px: 3.0}

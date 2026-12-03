@@ -215,6 +215,24 @@ _SPEC_DEFAULTS: dict[str, Any] = {
     # (`idx_t`/`idx_n`), so this costs no re-encode. The direct builder in
     # `build.py` plans episodes from scratch and rejects it.
     "episodic": True,
+    # Per-kind rates of the TOP of a nested frame-selection ladder, or None.
+    #
+    # `episodic: false` levels are drawn by a quota-limited greedy
+    # (`bank.select_frames`), and the greedy's output depends on the whole
+    # request, so on its own a lower dose is not a subset of a higher one. With
+    # `nest_rates` set, the greedy runs ONCE at these rates (the reference
+    # draw) and each level keeps, per (kind, slot), the first `round(rate * T)`
+    # frames in the order the reference accepted them. Every level that names
+    # the same `nest_rates` (and the same `seed`) therefore sits inside one
+    # draw: d1 subset d2 subset ... subset the top, per kind and per cell, with
+    # exact per-slot counts and the gap rule inherited from the reference. A
+    # level whose rates equal `nest_rates` IS the reference, byte-identical to
+    # the un-nested selection.
+    #
+    # Frame-selection levels only (`episodic: false`, a `bank`). Each level
+    # rate must be <= its nest rate; a kind may sit at 0 in a level and still
+    # take part in the reference draw.
+    "nest_rates": None,
 }
 
 #: `_SPEC_DEFAULTS` entries dropped from the `abl_id` payload when they hold
@@ -224,7 +242,8 @@ _SPEC_DEFAULTS: dict[str, Any] = {
 #: therefore hashes byte-identically to the same spec written before the key
 #: existed. `tests/test_seg_ablation_bank.py::test_committed_abl_ids_are_frozen`
 #: pins all 54 of them.
-_ABL_ID_LEGACY_DEFAULTS: dict[str, Any] = {"episodic": True}
+_ABL_ID_LEGACY_DEFAULTS: dict[str, Any] = {"episodic": True,
+                                           "nest_rates": None}
 
 
 @dataclass(frozen=True)
@@ -330,6 +349,8 @@ def normalize_spec(spec) -> dict:
             "seg_ablation.episodic: false requires seg_ablation.bank — frame "
             "selection sub-selects banked cell-frames (see seg_ablation/"
             "bank.py:select_frames). The direct builder plans episodes.")
+    if out["nest_rates"] is not None:
+        out["nest_rates"] = _normalize_nest_rates(out)
     if out["bank"] is not None and out["shared_across_trajectories"]:
         # A bank is planned per trajectory precisely so a given cell does not
         # receive the same corruption everywhere; sharing is the exact opposite
@@ -339,6 +360,52 @@ def normalize_spec(spec) -> dict:
             "seg_ablation.bank: banks are planned per trajectory by design "
             "(see seg_ablation/bank.py)")
     return out
+
+
+def _normalize_nest_rates(out) -> dict:
+    """Validate `seg_ablation.nest_rates` against the rest of a spec.
+
+    Returns a full {kind: float} mapping over KINDS (absent kinds -> 0.0), so
+    two specs that write the same reference with and without explicit zeros
+    hash the same.
+    """
+    nest_in = out["nest_rates"]
+    if not isinstance(nest_in, dict):
+        raise ValueError(
+            f"seg_ablation.nest_rates must be a mapping over {list(KINDS)}, "
+            f"got {type(nest_in).__name__}")
+    unknown = set(nest_in) - set(KINDS)
+    if unknown:
+        raise ValueError(
+            f"Unknown seg_ablation.nest_rates kinds {sorted(unknown)}. "
+            f"Known: {list(KINDS)}")
+    if out["episodic"] or out["bank"] is None:
+        # Nesting is defined on the frame-selection greedy. The episodic path
+        # is already nested by the bank's own `rank` and takes no reference.
+        raise ValueError(
+            "seg_ablation.nest_rates requires episodic: false and a "
+            "seg_ablation.bank — it nests frame-selection levels (see "
+            "seg_ablation/bank.py:select_frames)")
+    nest = {}
+    for kind in KINDS:
+        v = nest_in.get(kind, 0.0)
+        if v is None or isinstance(v, bool):
+            raise ValueError(
+                f"seg_ablation.nest_rates.{kind} must be a float, got {v!r}")
+        v = float(v)
+        if v < 0 or v > 1:
+            raise ValueError(
+                f"seg_ablation.nest_rates.{kind} must be in [0, 1], got {v}")
+        rate = out["kinds"][kind]["rate"]
+        if rate > v * (1 + 1e-9):
+            raise ValueError(
+                f"seg_ablation.kinds.{kind}.rate = {rate} exceeds "
+                f"seg_ablation.nest_rates.{kind} = {v}. A nested level is a "
+                f"sub-selection of the reference draw and can never exceed it.")
+        nest[kind] = v
+    if not any(v > 0 for v in nest.values()):
+        raise ValueError("seg_ablation.nest_rates has no kind above 0")
+    return nest
 
 
 def per_slot_counts(events, N):

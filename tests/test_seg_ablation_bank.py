@@ -52,7 +52,13 @@ from graph_dyno.seg_ablation.bank import (
 from graph_dyno.seg_ablation.bank_apply import apply_bank, materialize_level
 from graph_dyno.seg_ablation.bank_build import encode_chunk
 from graph_dyno.seg_ablation.build import _atomic_save, sidecar_paths
-from graph_dyno.seg_ablation.plan import MIN_EPISODE_GAP, abl_id, normalize_spec
+from graph_dyno.seg_ablation.plan import (
+    KINDS,
+    MIN_EPISODE_GAP,
+    OP_PARTIAL,
+    abl_id,
+    normalize_spec,
+)
 
 # The mini cache, the deterministic encoder and the from-scratch re-encoder all
 # already exist next door; reusing them is what makes "same as a direct build"
@@ -165,18 +171,6 @@ def _materialize(mini, spec, **kw):
         mini["dir"], spec, cache_id=mini["cache_id"], traj_idx=0,
         companion_suffix=FakeEncoder.companion_suffix, dt=mini["dt"],
         bank_configs_dir=mini["bank_configs"], verbose=False, **kw)
-
-
-def _resolvable(cfg):
-    """Supply the keys a level's interpolations reference.
-
-    `joint_*pct` set `seed: ${model.seed}` so that a seed wave varies the
-    corruption realization and not only model init. Hydra provides `model` at
-    compose time; a test loading the level file on its own does not, and the
-    interpolation would raise. Seed 0 is the right stand-in — it is the value
-    `abl_id` was frozen against.
-    """
-    return OmegaConf.merge(OmegaConf.create({"model": {"seed": 0}}), cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +339,7 @@ class TestIdentity:
         checked = 0
         for path in sorted(glob.glob(os.path.join(
                 ROOT, "configs", "seg_ablation", "*.yaml"))):
-            cfg = _resolvable(OmegaConf.load(path))
+            cfg = OmegaConf.load(path)
             s = normalize_spec(cfg.seg_ablation)
             if not s["bank"]:
                 continue                     # a directly-built level
@@ -837,7 +831,7 @@ def test_committed_abl_ids_are_frozen():
     seen = {}
     for path in sorted(glob.glob(os.path.join(
             ROOT, "configs", "seg_ablation", "*.yaml"))):
-        cfg = _resolvable(OmegaConf.load(path))
+        cfg = OmegaConf.load(path)
         if "seg_ablation" not in cfg:
             continue
         seen[os.path.basename(path)[:-len(".yaml")]] = abl_id(cfg.seg_ablation)
@@ -1077,3 +1071,242 @@ class TestFrameSelectionEndToEnd:
                                    save_geo=False)
         assert stats["per_kind"]["partial"]["episodic"] is True
         assert stats["per_kind"]["partial"]["mean_len"] > 1.0
+
+
+# ---------------------------------------------------------------------------
+# Nested frame selection (`nest_rates`)
+# ---------------------------------------------------------------------------
+
+#: The joint family in miniature on `chain_graph` (T 200, N 12): 1..4 frames
+#: per slot of every kind, the top at 4, which the mini bank fills exactly.
+_NEST_KINDS = ("partial", "scale", "miss", "merge")
+
+
+def _frames(T, f):
+    return {k: f / T for k in _NEST_KINDS}
+
+
+def _cell_frames(plans, sel):
+    """{kind: set of (slot, t)} — the per-cell content of a selection."""
+    out = {}
+    for kind, (ep, t) in sel.items():
+        slot = np.asarray(plans[kind]["slot"], dtype=np.int64)[ep]
+        out[kind] = set(zip(slot.tolist(), t.tolist()))
+    return out
+
+
+class TestNestedFrameSelection:
+    """`select_frames(..., nest_rates=...)`: one reference draw, nested doses.
+
+    Without it every level is its own quota-limited greedy fill, so a lower
+    dose is not a subset of a higher one, and a level seed redraws the
+    placement for every training seed. The single-kind ladders never had either
+    problem: they keep a prefix of the bank's fixed per-slot rank.
+    """
+
+    def _plans(self, chain_graph):
+        T, N, W = chain_graph
+        return {k: build_bank_plan(TEST_BANK, k, cache_id="x", traj_idx=0,
+                                   T=T, N=N, W_interactions=W)
+                for k in _NEST_KINDS}, T, N
+
+    def _ladder(self, chain_graph):
+        plans, T, N = self._plans(chain_graph)
+        nest = _frames(T, 4)
+        levels = []
+        for f in (1, 2, 3, 4):
+            sel, short = select_frames(plans, _frames(T, f), nest_rates=nest)
+            assert not short, f"level {f}: {short}"
+            levels.append(_cell_frames(plans, sel))
+        return plans, T, N, levels
+
+    def test_doses_are_strictly_nested_per_kind(self, chain_graph):
+        _, _, _, levels = self._ladder(chain_graph)
+        for lo, hi in zip(levels, levels[1:]):
+            for kind in _NEST_KINDS:
+                assert lo[kind] < hi[kind], \
+                    f"{kind}: a lower dose is not a strict subset of the next"
+
+    def test_per_slot_counts_are_exact_at_every_dose(self, chain_graph):
+        plans, T, N, levels = self._ladder(chain_graph)
+        for f, level in zip((1, 2, 3, 4), levels):
+            for kind in _NEST_KINDS:
+                counts = np.bincount([s for s, _ in level[kind]], minlength=N)
+                assert set(counts.tolist()) == {f}, \
+                    f"{kind} at {f}/slot: counts {sorted(set(counts.tolist()))}"
+
+    def test_the_gap_holds_at_every_dose(self, chain_graph):
+        """Inherited from the reference, across kinds and both merge roles."""
+        plans, T, N = self._plans(chain_graph)
+        for f in (1, 2, 3, 4):
+            sel, _ = select_frames(plans, _frames(T, f),
+                                   nest_rates=_frames(T, 4))
+            by_slot = {}
+            for kind, (ep, t) in sel.items():
+                roles = [np.asarray(plans[kind]["slot"])[ep]]
+                if kind == "merge":
+                    roles.append(np.asarray(plans[kind]["partner"])[ep])
+                for role in roles:
+                    for s, tt in zip(role.tolist(), t.tolist()):
+                        by_slot.setdefault(s, []).append(tt)
+            for s, ts in by_slot.items():
+                ts = np.sort(np.asarray(ts))
+                if ts.size > 1:
+                    assert (np.diff(ts) - 1).min() >= MIN_EPISODE_GAP, \
+                        f"level {f} slot {s}: frames {ts.tolist()} too close"
+
+    def test_the_top_is_the_un_nested_selection(self, chain_graph):
+        """`rates == nest_rates` reproduces the plain call byte for byte."""
+        plans, T, _ = self._plans(chain_graph)
+        top = _frames(T, 4)
+        for seed in (0, 7):
+            a, sa = select_frames(plans, top, level_seed=seed)
+            b, sb = select_frames(plans, top, level_seed=seed, nest_rates=top)
+            assert sa == sb
+            assert set(a) == set(b)
+            for kind in a:
+                assert np.array_equal(a[kind][0], b[kind][0])
+                assert np.array_equal(a[kind][1], b[kind][1])
+
+    def test_a_level_with_a_nest_kind_at_zero_is_still_a_subset(self,
+                                                               chain_graph):
+        """Zeroing a kind must not free its frames for the others.
+
+        The reference is drawn at `nest_rates` whatever the level asks, so the
+        level with miss at 0 is a sub-selection of the SAME draw as the top
+        rather than a fresh fill that would hand miss's frames to partial.
+        """
+        plans, T, N = self._plans(chain_graph)
+        nest = _frames(T, 4)
+        top = _cell_frames(plans, select_frames(plans, nest,
+                                                nest_rates=nest)[0])
+        level = dict(_frames(T, 2), miss=0.0)
+        sel, short = select_frames(plans, level, nest_rates=nest)
+        assert not short
+        assert "miss" not in sel
+        got = _cell_frames(plans, sel)
+        for kind, cells in got.items():
+            assert cells <= top[kind], f"{kind} left the reference draw"
+        # and the same at the level's full top: identical, not merely a subset
+        sel4, _ = select_frames(plans, dict(nest, miss=0.0), nest_rates=nest)
+        for kind, cells in _cell_frames(plans, sel4).items():
+            assert cells == top[kind]
+
+    def test_a_rate_above_the_nest_rate_is_fatal(self, chain_graph):
+        plans, T, _ = self._plans(chain_graph)
+        nest = _frames(T, 2)
+        with pytest.raises(ValueError, match="never exceed its reference"):
+            select_frames(plans, _frames(T, 3), nest_rates=nest)
+        # a kind the reference does not hold at all is the same error
+        with pytest.raises(ValueError, match="never exceed its reference"):
+            select_frames(plans, {"partial": 1 / T, "id_swap": 1 / T},
+                          nest_rates=nest)
+
+    def test_a_missing_nest_plan_is_fatal(self, chain_graph):
+        plans, T, _ = self._plans(chain_graph)
+        del plans["miss"]
+        with pytest.raises(ValueError, match="no plan was given"):
+            select_frames(plans, {"partial": 1 / T},
+                          nest_rates=_frames(T, 2))
+
+
+class TestNestedFrameSelectionEndToEnd:
+
+    _TOP = {"partial": 1 / 60, "miss": 1 / 60}
+
+    def _nested(self, rates, nest=None):
+        spec = _level(rates)
+        spec["episodic"] = False
+        spec["nest_rates"] = dict(self._TOP if nest is None else nest)
+        return normalize_spec(spec)
+
+    @pytest.mark.parametrize("bad, match", [
+        ({"partial": -0.1}, r"must be in \[0, 1\]"),
+        ({"partial": 1.5}, r"must be in \[0, 1\]"),
+        ({"partial": None}, "must be a float"),
+        ({"blur": 0.1}, "Unknown seg_ablation.nest_rates kinds"),
+        ({"partial": 1 / 120, "miss": 1 / 60}, "exceeds"),
+        ([0.1, 0.1], "must be a mapping"),
+    ])
+    def test_an_invalid_nest_rates_is_fatal(self, bad, match):
+        spec = _level({"partial": 1 / 60})
+        spec["episodic"] = False
+        spec["nest_rates"] = bad
+        with pytest.raises(ValueError, match=match):
+            normalize_spec(spec)
+
+    def test_an_all_zero_reference_is_fatal(self):
+        spec = _level({})
+        spec["episodic"] = False
+        spec["nest_rates"] = {"partial": 0.0}
+        with pytest.raises(ValueError, match="no kind above 0"):
+            normalize_spec(spec)
+
+    def test_nest_rates_needs_frame_selection_and_a_bank(self):
+        spec = _level({"partial": 1 / 60})          # episodic: true
+        spec["nest_rates"] = dict(self._TOP)
+        with pytest.raises(ValueError, match="requires episodic: false"):
+            normalize_spec(spec)
+        with pytest.raises(ValueError, match="requires seg_ablation.bank"):
+            normalize_spec({"enabled": True, "episodic": False,
+                            "nest_rates": dict(self._TOP),
+                            "kinds": {"partial": {"rate": 1 / 60}}})
+
+    def test_it_re_keys_the_level_but_not_the_un_nested_one(self):
+        plain = _level(self._TOP)
+        plain["episodic"] = False
+        plain = normalize_spec(plain)
+        assert plain["nest_rates"] is None
+        assert abl_id(plain) != abl_id(self._nested(self._TOP))
+        # explicit zeros for the other kinds are the same reference
+        padded = dict(self._TOP, scale=0.0, merge=0.0, id_swap=0.0)
+        assert abl_id(self._nested(self._TOP)) == \
+            abl_id(self._nested(self._TOP, nest=padded))
+
+    def test_a_level_with_miss_at_zero_keeps_the_tops_partial_cells(self,
+                                                                    banked):
+        geo_top, _, st_top = _materialize(banked, self._nested(self._TOP),
+                                          save_geo=False)
+        geo_lvl, _, st_lvl = _materialize(
+            banked, self._nested({"partial": 1 / 60}), save_geo=False)
+        op_top = np.asarray(geo_top["op"])
+        op_lvl = np.asarray(geo_lvl["op"])
+        assert (op_top == OP_PARTIAL).any()
+        assert np.array_equal(op_top == OP_PARTIAL, op_lvl == OP_PARTIAL), \
+            "zeroing miss moved partial's cell-frames"
+        assert st_lvl["per_kind"]["miss"]["n_episodes"] == 0
+        assert st_top["per_kind"]["miss"]["n_episodes"] > 0
+        for st in (st_top, st_lvl):
+            for kind in PLAN_KINDS:
+                assert st["per_kind"][kind]["nest_rate"] == \
+                    pytest.approx(self._TOP.get(kind, 0.0))
+
+
+def test_joint_levels_share_one_nested_draw():
+    """The committed joint family is one placement with nested doses.
+
+    Same `abl_id` whatever the training seed (one draw for every run of a
+    level), one shared `nest_rates` equal to joint_10pct's own rates (the top
+    of the ladder IS the reference), and every level at or below it.
+    """
+    levels = ("joint_1pct", "joint_2pct", "joint_5pct", "joint_10pct")
+    cfgs = {lvl: OmegaConf.load(os.path.join(
+        ROOT, "configs", "seg_ablation", f"{lvl}.yaml")) for lvl in levels}
+    top = normalize_spec(cfgs["joint_10pct"].seg_ablation)
+    ref = {k: top["kinds"][k]["rate"] for k in KINDS}
+
+    ids = {}
+    for lvl, cfg in cfgs.items():
+        per_seed = {
+            abl_id(OmegaConf.merge(
+                OmegaConf.create({"model": {"seed": seed}}), cfg).seg_ablation)
+            for seed in (0, 10, 110, 300)}
+        assert len(per_seed) == 1, f"{lvl}: abl_id varies with model.seed"
+        ids[lvl] = per_seed.pop()
+
+        s = normalize_spec(cfg.seg_ablation)
+        assert s["seed"] == 0 and s["episodic"] is False
+        assert s["nest_rates"] == ref, f"{lvl}: a different reference draw"
+        for k in KINDS:
+            assert s["kinds"][k]["rate"] <= ref[k] + 1e-12, (lvl, k)
+    assert len(set(ids.values())) == len(levels), ids

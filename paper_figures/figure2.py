@@ -426,7 +426,7 @@ def _resolve_save_path(run_name, experiments_dir="./experiments"):
     return _find_run_by_mlflow_name(run_name)
 
 
-def _load_embedding_panel_data(run_or_path, device, epoch=None):
+def _load_embedding_panel_data(run_or_path, device, epoch=None, ckpt_name="graph_decoder_model.pth"):
     """Read parameter_embedding + metadata from a run's checkpoint.
 
     Accepts either an MLflow run name, a Hydra path, or an already-resolved
@@ -450,7 +450,7 @@ def _load_embedding_panel_data(run_or_path, device, epoch=None):
                 "saves every 20 epochs)."
             )
     else:
-        ckpt_path = save_path / "graph_decoder_model.pth"
+        ckpt_path = save_path / ckpt_name
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Embedding-run checkpoint not found: {ckpt_path}")
     state = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -472,7 +472,8 @@ def make_figure(run_name, n_steps, trajectory_index, start_timestep,
                 cmap, output_path, dpi, n_cells=N_CELLS,
                 embedding_run_name=None,
                 experiment=None, embedding_experiment=None,
-                embedding_epoch=None, heldout_seed_offset=HELDOUT_SEED_OFFSET):
+                embedding_epoch=None, heldout_seed_offset=HELDOUT_SEED_OFFSET,
+                embedding_ckpt="final"):
     run = _resolve_run(run_name=run_name, experiment=experiment)
     model = run["model"]
     cfg = run["cfg"]
@@ -488,7 +489,9 @@ def make_figure(run_name, n_steps, trajectory_index, start_timestep,
     else:
         embed_source = save_path
     latest_param_embedding, embed_metadata, latest_ckpt = _load_embedding_panel_data(
-        embed_source, device, epoch=embedding_epoch)
+        embed_source, device, epoch=embedding_epoch,
+        ckpt_name={"final": "graph_decoder_model.pth",
+                   "best": "graph_decoder_model_best.pth"}[embedding_ckpt])
     print(f"Loaded parameter_embedding from: {latest_ckpt}")
     # train.py calls this before building dataloaders to populate cfg.shape.dino_model
     # (and dino_use_patches) from the decoder checkpoint; load_run doesn't, so we
@@ -727,12 +730,15 @@ def make_figure(run_name, n_steps, trajectory_index, start_timestep,
         else:
             embed_2d = embed
             xlabel, ylabel = r"$\lambda_0$", r"$\lambda_1$"
+        # Small edgeless points in random order (no group drawn wholly on top),
+        # equal aspect, square limits fitted to the data.
+        order = np.random.default_rng(0).permutation(embed_2d.shape[0])
         if color_values is not None:
             cvals = color_values[:embed_2d.shape[0]]
             embed_cmap, embed_norm, embed_unique = make_pastel_discrete(cvals)
-            sns.scatterplot(x=embed_2d[:, 0], y=embed_2d[:, 1],
-                            hue=cvals, palette=embed_cmap, hue_norm=embed_norm,
-                            legend=False, ax=ax_embed, s=5)
+            ax_embed.scatter(embed_2d[order, 0], embed_2d[order, 1],
+                             c=cvals[order], cmap=embed_cmap, norm=embed_norm,
+                             s=1.5, linewidths=0, alpha=0.9, rasterized=True)
             sm = plt.cm.ScalarMappable(cmap=embed_cmap, norm=embed_norm)
             sm.set_array([])
             cb = fig.colorbar(sm, ax=ax_embed, ticks=embed_unique)
@@ -740,11 +746,21 @@ def make_figure(run_name, n_steps, trajectory_index, start_timestep,
             cb.set_label(r"$\gamma$", rotation=0, labelpad=6,
                          fontsize=8, va="center")
         else:
-            sns.scatterplot(x=embed_2d[:, 0], y=embed_2d[:, 1],
-                            color="C0", legend=False, ax=ax_embed, s=5)
+            ax_embed.scatter(embed_2d[order, 0], embed_2d[order, 1], color="C0",
+                             s=1.5, linewidths=0, alpha=0.9, rasterized=True)
+        lo, hi = embed_2d.min(0), embed_2d.max(0)
+        span = (hi - lo).max() * 1.16
+        ctr = (lo + hi) / 2
+        ax_embed.set_xlim(ctr[0] - span / 2, ctr[0] + span / 2)
+        ax_embed.set_ylim(ctr[1] - span / 2, ctr[1] + span / 2)
+        ax_embed.set_aspect("equal", adjustable="box")
+        ax_embed.set_anchor("E")  # keep the square next to its colorbar
+        # two ticks per axis (as in d/e): the outermost multiples of 0.5 inside the limits
+        for axis, (a, b) in ((ax_embed.xaxis, ax_embed.get_xlim()), (ax_embed.yaxis, ax_embed.get_ylim())):
+            t = np.arange(np.ceil(a / 0.5), np.floor(b / 0.5) + 1) * 0.5
+            axis.set_ticks([t[0], t[-1]] if len(t) > 1 else t)
         ax_embed.set_xlabel(xlabel, labelpad=-1)
-        ax_embed.set_ylabel(ylabel, labelpad=4, rotation=0)
-        ax_embed.set_yticks([0, 4])
+        ax_embed.set_ylabel(ylabel, labelpad=8, rotation=0, va="center")
 
     for ax in top_axes:
         p = ax.get_position()
@@ -825,6 +841,10 @@ def _parse_args():
                         "param_embedding_epoch_<N>.pt snapshot saved by "
                         "train.py every 20 epochs. Default: use the final "
                         "graph_decoder_model.pth.")
+    p.add_argument("--embedding-ckpt", choices=["final", "best"], default="final",
+                   help="Checkpoint the embedding panel reads when --epoch is not given: "
+                        "graph_decoder_model.pth (final, the paper default) or "
+                        "graph_decoder_model_best.pth (best, as the rollout panels).")
     p.add_argument("--n-steps", type=int, default=N_STEPS)
     p.add_argument("--n-cells", type=int, default=N_CELLS)
     p.add_argument("--heldout-seed-offset", type=int, default=HELDOUT_SEED_OFFSET,
@@ -861,5 +881,6 @@ if __name__ == "__main__":
         embedding_run_name=args.embedding_run_name,
         embedding_experiment=args.embedding_experiment,
         embedding_epoch=args.epoch,
+        embedding_ckpt=args.embedding_ckpt,
         heldout_seed_offset=None if args.training_data else args.heldout_seed_offset,
     )
