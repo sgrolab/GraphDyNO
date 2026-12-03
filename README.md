@@ -167,34 +167,37 @@ If you keep the data elsewhere, pass `data.params.root=/path/to/ctc` to
 
 ### Simulated datasets and trained checkpoints (Git LFS)
 
-The simulated trajectory datasets (`data/<dataset>/trajectories_<hash>.tar.zst`,
-~6 GB in total) and the trained checkpoints behind the figures
-(`model_checkpoints.tar.zst`, ~3.4 GB) are stored with
+The simulated trajectory datasets (`data/<dataset>/trajectories_<hash>.tar.zst`) and the trained checkpoints behind the figures
+(`model_checkpoints/model_checkpoints.part{1,2}.tar.zst`) are stored with
 [Git LFS](https://git-lfs.com) as zstd-compressed tarballs. Install `git-lfs`
 and `zstd` first (e.g. `conda install -c conda-forge git-lfs zstd`,
 `brew install git-lfs zstd`, or `apt install git-lfs zstd`).
 
 Unpacked, they are large: each dataset folder expands to roughly 50–250 GB,
-and the checkpoints to ~20 GB. To download only what you need, clone without
+and the checkpoints to ~28 GB. To download only what you need, clone without
 the LFS files and pull selectively:
 
 ```bash
 git lfs install                                        # once per machine
 GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/sgrolab/GraphDyNO.git
 cd GraphDyNO
-git lfs pull --include="model_checkpoints.tar.zst"     # checkpoints only
+git lfs pull --include="model_checkpoints/*.tar.zst"   # checkpoints only
 git lfs pull --include="data/growing_cell_cache/*"     # a single dataset
-git lfs pull                                           # or everything (~9.4 GB)
+git lfs pull                                           # or everything (~11 GB)
 ```
 
 A plain `git clone` with git-lfs installed downloads every archive. If you
 cloned before installing git-lfs, the `.tar.zst` files are small pointer
 stubs; run `git lfs install && git lfs pull` to fetch them.
 
-Unpack the checkpoints at the repo root, which creates `model_checkpoints/`:
+The checkpoints come in two parts, each holding different subfolders, so
+unpack both. They unpack into `model_checkpoints/`, the folder that holds them
+(run from the repo root):
 
 ```bash
-zstd -dc model_checkpoints.tar.zst | tar -xf -
+for a in model_checkpoints/model_checkpoints.part*.tar.zst; do
+    zstd -dc "$a" | tar -xf - -C model_checkpoints --strip-components=1
+done
 ```
 
 Each dataset archive unpacks into the folder that contains it:
