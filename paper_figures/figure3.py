@@ -1,8 +1,13 @@
 """Combined 2x3 embedding figure.
 
-Row 1: linear-growth case -- parameter embedding + PC0 axis, gamma vs PC0;
-       kl_rate embedding.
-Row 2: oscillatory case   -- one H = 64 run (`run_training.sh grok-h64`):
+Row 1: linear-growth case -- parameter embedding + PC0 axis, gamma vs PC0 (a, b; best
+       checkpoint); membrane-stiffness k_l embedding (c; final checkpoint).
+       a-b: every run is scored on R^2_nl of gamma from lambda (the R^2 panel b prints)
+       and the run at the median is drawn (_median_pick: for an even count the lower of
+       the two middle runs; ties go to the lowest seed). c: the run figure 4's DINO
+       membrane-stiffness panel draws (figure4.median_ari_run: median k-means ARI of k_l).
+       --growth-run / --kl-run override.
+Row 2: oscillatory case   -- one H = 512 run (`run_training.sh grok-h64`):
        its epoch-40 embedding snapshot coloured by alpha*omega, then its
        epoch-200 snapshot coloured by alpha and by omega (_grok_common).
        Every matching run is scored on those three cells (alpha*omega @ 40,
@@ -10,15 +15,17 @@ Row 2: oscillatory case   -- one H = 64 run (`run_training.sh grok-h64`):
        draws the run nearest the median on all three (median_index; --grok-run
        overrides), and d-f print that run's own R^2 (full lambda: its row of the
        grok_recovery_table.py per-run CSV).
-Every R^2 the figure prints (b, d, e, f) and the drawn grok seed also go to
+Every R^2 the figure prints (b, d, e, f), panel c's ARI and the drawn seeds also go to
 figure3.values.tsv next to the output, so table_values.py can make \\pv keys of them:
-  figure3.grok_seed, figure3.growth_{lin,nl},
+  figure3.growth_seed, figure3.growth_{lin,nl}, figure3.kl_seed, figure3.kl_ari,
+  figure3.grok_seed,
   figure3.alpha_omega.ep40_{lin,nl}, figure3.alpha.ep200_{lin,nl}, figure3.omega.ep200_{lin,nl}
 """
 import argparse
 import csv
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 import cmocean
@@ -27,15 +34,15 @@ import matplotlib.colors
 import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
+import torch
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import mutual_info_regression
 
-from graph_dyno.plotting.plot import load_run
-
-from _ckpt_store import add_source_args, apply_source_args, ckpt_root
+from _ckpt_store import (CkptRun, StateDictView, add_source_args, apply_source_args,
+                         ckpt_path)
 from _grok_common import EARLY, LATE, find_runs, median_index, score_runs
 from _run_lookup import (  # noqa: E402  (importing from sibling after sys.path tweak)
-    find_run_in_experiment,
+    find_runs_in_experiment,
     load_experiments_yaml,
     setup_mlflow_uri,
 )
@@ -44,21 +51,72 @@ matplotlib.rcParams["svg.fonttype"] = "none"
 matplotlib.rcParams["pdf.fonttype"] = 42  # embed TrueType, not Type 3
 matplotlib.rcParams["font.family"] = "DejaVu Sans"
 
+_CKPT_FILES = {"best": "graph_decoder_model_best.pth", "final": "graph_decoder_model.pth"}
 
-def _resolve_run(*, run_name=None, experiment=None,
-                 metric="best_val_loss", direction="min",
-                 tag_filters=None, param_filters=None,
-                 use_last=False):
-    """Pick a run by explicit name or by experiment lookup."""
-    if run_name and ckpt_root() is None:
-        return load_run(run_name, use_last=use_last)
-    if experiment:
-        return find_run_in_experiment(
-            experiment, metric=metric, direction=direction,
-            tag_filters=tag_filters, param_filters=param_filters,
-            use_last=use_last, run_name=run_name,
-        )
-    raise ValueError("Must specify a run name or an experiment name.")
+
+def _load_ckpt(run, which):
+    """StateDictView of a run's `which` ("best" / "final") checkpoint, else of its other one
+    (plot.load_run's order), or None. MLflow runs: hydra dir first, as load_run reads
+    it, then the artifact dir."""
+    for w in (which, {"best": "final", "final": "best"}[which]):
+        if isinstance(run, CkptRun):
+            path = ckpt_path(run, w)
+        else:
+            path = next((Path(b) / _CKPT_FILES[w] for b in
+                         (run.data.tags.get("hydra_output_dir"),
+                          urlparse(run.info.artifact_uri).path)
+                         if b and (Path(b) / _CKPT_FILES[w]).exists()), None)
+        if path is not None:
+            if w != which:
+                print(f"  {run.info.run_name}: no {which} checkpoint, using {w}")
+            return StateDictView(torch.load(path, map_location="cpu", weights_only=False))
+    return None
+
+
+def _median_pick(experiment, score_fn, what, *, tag_filters=None, which="final",
+                 run_name=None):
+    """(model, score, seed, note) of the drawn run of `experiment`.
+
+    Scores every matching run's `which` checkpoint with `score_fn(model)`, a number or an
+    (R^2_lin, R^2_nl) pair (ranked on R^2_nl). The drawn run is `run_name` if given, else
+    the one at the median score: for an even count the lower of the two middle runs (so a
+    panel never looks better than the median), with ties going to the lowest seed
+    (figure4's rule, on seed-sorted runs, so MLflow and --ckpt-dir pick alike).
+    """
+    runs = find_runs_in_experiment(experiment, tag_filters=tag_filters)
+    runs.sort(key=lambda r: int(r.data.params.get("model.seed", 0)))
+    picked = []
+    for r in runs:
+        model = _load_ckpt(r, which)
+        if model is None:
+            print(f"  [{experiment}] {r.info.run_name}: no checkpoint, skipped")
+            continue
+        s = score_fn(model)
+        key = s[1] if isinstance(s, tuple) else s
+        if np.isfinite(key):
+            picked.append((r, model, s, key))
+    if not picked:
+        raise SystemExit(f"[{experiment}] no run matching {tag_filters} to score")
+    keys = np.array([p[3] for p in picked])
+    names = [p[0].info.run_name for p in picked]
+    if run_name is None:
+        i = int(np.argsort(keys, kind="stable")[(len(keys) - 1) // 2])
+        how = f"median {what} over {len(picked)} runs"
+    elif run_name in names:
+        i = names.index(run_name)
+        how = "picked by name"
+    else:
+        raise SystemExit(f"run {run_name!r} is not among the {len(picked)} scored runs "
+                         f"of {experiment}: {', '.join(names)}")
+    r, model, s, key = picked[i]
+    seed = str(r.data.params.get("model.seed"))
+    rank = int(np.argsort(np.argsort(keys, kind="stable"), kind="stable")[i]) + 1
+    note = f"run {r.info.run_name} ({how})"
+    print(f"[{experiment}] {note}: {what} {key:.3f}, rank {rank}/{len(picked)} "
+          f"(median {np.median(keys):.3f}, range {keys.min():.3f}-{keys.max():.3f})")
+    print("  per run: " + ", ".join(
+        f"s{p[0].data.params.get('model.seed')} {p[3]:.3f}" for p in picked))
+    return model, s, seed, note
 
 
 def _pca_axis(embedding):
@@ -136,6 +194,33 @@ def _pick_grok(experiment, run_name, early, late, extra_cells=()):
     return snaps[i], run_r2, note
 
 
+def _pick_kl(run_name=None):
+    """(model, ARI, seed, note) for panel c: the DINO membrane-stiffness run figure 4's
+    scatter panel draws (figure4.median_ari_run, final checkpoint), or `run_name` among
+    the runs figure 4 scores."""
+    import figure4
+
+    if run_name is None:
+        run, ari, n = figure4.median_ari_run("mem", "dino")
+        how = f"figure 4's DINO membrane-stiffness panel: median k-means ARI over {n} runs"
+    else:
+        spec = next(s for s in figure4.SPECS if s["slug"] == "mem")
+        runs = figure4._fetch_full_runs(spec["experiment"], spec["filters"])["dino"]
+        named = [r for r in runs if r.info.run_name == run_name]
+        if not named:
+            raise SystemExit(f"--kl-run {run_name!r} is not among figure 4's DINO "
+                             f"{spec['experiment']} runs: "
+                             + ", ".join(r.info.run_name for r in runs))
+        run, ari, how = named[0], None, "--kl-run"
+    model = _load_ckpt(run, "final")
+    if ari is None:
+        ari = figure4._recovery_ari(model.parameter_embedding.detach().cpu().numpy(),
+                                    model.get_metadata("kls").detach().cpu().numpy())
+    note = f"run {run.info.run_name} ({how})"
+    print(f"panel c: {note}, k-means ARI of k_l {ari:.3f}")
+    return model, ari, str(run.data.params.get("model.seed")), note
+
+
 def r2_rows(prefix, r2, what):
     """values.tsv rows `<prefix>_lin`, `<prefix>_nl` for an (R^2_lin, R^2_nl) pair, printed
     with 2 decimals as the panels print them."""
@@ -199,9 +284,14 @@ def _embedding_scatter(ax, embedding, hue_np, hue_label,
                     hue=hue_np, palette=cmap, hue_norm=norm,
                     legend=False, ax=ax, s=9)
     if pca_axis is not None and projection is not None:
+        # The line spans the points along the axis, through their centroid. Measured on
+        # the points themselves: `projection` from _pca_axis is centered (PCA), so
+        # `projection - centroid @ axis` shifted the line off the data by the centroid's
+        # offset along the axis.
         centroid = embedding_2d.mean(axis=0)
         c_proj = centroid @ pca_axis
-        t_lo, t_hi = projection.min() - c_proj, projection.max() - c_proj
+        along = embedding_2d @ pca_axis
+        t_lo, t_hi = along.min() - c_proj, along.max() - c_proj
         p_lo = centroid + t_lo * pca_axis
         p_hi = centroid + t_hi * pca_axis
         ax.plot([p_lo[0], p_hi[0]], [p_lo[1], p_hi[1]],
@@ -346,8 +436,6 @@ def make_figure(growth_run_name=None,
                 kl_run_name=None,
                 growth_experiment=None,
                 grok_experiment=None,
-                kl_experiment=None,
-                kl_filters=None,
                 output_path="./figures/combined_embedding_figure.png",
                 dpi=300,
                 early=EARLY,
@@ -357,11 +445,14 @@ def make_figure(growth_run_name=None,
     plt.rcParams["xtick.labelsize"] = 8
     plt.rcParams["ytick.labelsize"] = 8
 
-    run_growth = _resolve_run(run_name=growth_run_name, experiment=growth_experiment)
-    model_growth = run_growth["model"]
-    run_kl = _resolve_run(run_name=kl_run_name, experiment=kl_experiment,
-                          tag_filters=kl_filters, use_last=True)
-    model_kl = run_kl["model"]
+    def _growth_r2(model):
+        return _compute_lin_nl_r2(model.parameter_embedding.detach().cpu().numpy(),
+                                  model.get_metadata("growth_rates").detach().cpu().numpy())
+
+    model_growth, growth_r2, growth_seed, growth_note = _median_pick(
+        growth_experiment, _growth_r2, "R2_nl of gamma", which="best",
+        run_name=growth_run_name)
+    model_kl, kl_ari, kl_seed, kl_note = _pick_kl(kl_run_name)
     snaps, grok_r2, grok_note = _pick_grok(grok_experiment, grok_run_name, early, late)
     print(f"oscillatory row epochs: {early} / {late}")
 
@@ -423,30 +514,14 @@ def make_figure(growth_run_name=None,
     ax_a = fig.add_subplot(gs[0, 0])
     _embedding_scatter(ax_a, growth_embedding, growth_rate, r"$\gamma$",
                        pca_axis=growth_pc_axis, projection=growth_pc_proj)
-    # A few cells sit far from the rest (λ0 ≈ 0.38 in the H = 64 run, on the right;
-    # λ0 ≈ -0.33 in the unified 150-epoch run, on the left: the embedding's sign is
-    # arbitrary). Crop the x-range to the bulk, at the outer Tukey fences
-    # (Q1 - 3 IQR, Q3 + 3 IQR) of λ0, on both sides, and mark off-scale cells with an
-    # arrowhead on that edge. (A fixed crop at 0.15 cut off 150/400 cells of the
-    # unified-config run.)
+    # No x-crop: every cell at its own position (until 2026-12-03 the x-range was cut at the
+    # outer Tukey fences of λ0, with edge arrowheads for the few cells beyond them).
     x0 = growth_embedding[:, 0]
-    q1, q3 = np.percentile(x0, [25, 75])
-    lo_fence, hi_fence = max(x0.min(), q1 - 3 * (q3 - q1)), min(x0.max(), q3 + 3 * (q3 - q1))
-    pad = 0.05 * (hi_fence - lo_fence)
-    a_x_lo, a_x_hi = lo_fence - pad, hi_fence + pad
-    ax_a.set_xlim(a_x_lo, a_x_hi)
-    norm_a = plt.Normalize(growth_rate.min(), growth_rate.max())
-    for edge, off_scale, marker in ((a_x_hi, x0 > a_x_hi, ">"), (a_x_lo, x0 < a_x_lo, "<")):
-        ax_a.scatter(np.full(off_scale.sum(), edge), growth_embedding[off_scale, 1],
-                     c=growth_rate[off_scale], cmap="viridis", norm=norm_a,
-                     marker=marker, s=16, clip_on=False, zorder=4)
-    print(f"panel a: λ0 shown in [{a_x_lo:.3f}, {a_x_hi:.3f}]; off-scale cells: "
-          f"{int((x0 < a_x_lo).sum())} left, {int((x0 > a_x_hi).sum())} right (of {len(x0)})")
+    print(f"panel a: λ0 in [{x0.min():.3f}, {x0.max():.3f}] (all {len(x0)} cells shown)")
 
     ax_b = fig.add_subplot(gs[0, 1])
-    growth_r2 = _projection_correlation(ax_b, growth_pc_proj, growth_rate, r"$\gamma$",
-                                        log_scale=False, text_loc="upper right",
-                                        embedding=growth_embedding)
+    _projection_correlation(ax_b, growth_pc_proj, growth_rate, r"$\gamma$",
+                            log_scale=False, text_loc="upper right", r2=growth_r2)
 
     ax_c = fig.add_subplot(gs[0, 2])
     _kl_rate_scatter(ax_c, model_kl)
@@ -508,10 +583,13 @@ def make_figure(growth_run_name=None,
     print(f"Saved {svg_path}")
     print(f"Saved {pdf_path}")
 
-    growth_src = growth_run_name or f"best run of {growth_experiment}"
-    rows = [("figure3.grok_seed", str(snaps.run.data.params.get("model.seed")),
-             f"Fig 3 d-f seed: {grok_note}")]
-    rows += r2_rows("figure3.growth", growth_r2, f"Fig 3b gamma from lambda, {growth_src}")
+    rows = [("figure3.growth_seed", growth_seed, f"Fig 3 a-b seed: {growth_note}")]
+    rows += r2_rows("figure3.growth", growth_r2, f"Fig 3b gamma from lambda, {growth_note}")
+    rows += [("figure3.kl_seed", kl_seed, f"Fig 3c seed: {kl_note}"),
+             ("figure3.kl_ari", f"{kl_ari:.2f}",
+              f"Fig 3c k-means ARI of k_l (figure4._recovery_ari), {kl_note}"),
+             ("figure3.grok_seed", str(snaps.run.data.params.get("model.seed")),
+              f"Fig 3 d-f seed: {grok_note}")]
     for target, epoch, panel in (("alpha_omega", early, "d"), ("alpha", late, "e"),
                                  ("omega", late, "f")):
         rows += r2_rows(f"figure3.{target}.ep{epoch}", grok_r2[(target, epoch)],
@@ -527,22 +605,21 @@ def _parse_args():
     # paper_figures/experiments.yaml.
     p.add_argument("--growth-experiment", default=cfg.get("growth"))
     p.add_argument("--grok-experiment", default=None,
-                   help="H = 64 experiment for row 2 (default: grok_h64 in experiments.yaml)")
-    p.add_argument("--kl-experiment", default=cfg.get("kl"))
-    # Explicit run-name overrides for picking a specific seed/run.
-    p.add_argument("--growth-run", default=None)
+                   help="H = 512 experiment for row 2 (default: grok_h64 in experiments.yaml)")
+    # Explicit run-name overrides (MLflow run name, or seed_<N> with --ckpt-dir).
+    p.add_argument("--growth-run", default=None,
+                   help="run for panels a-b (default: the median R^2_nl of gamma)")
     p.add_argument("--grok-run", default=None,
-                   help="H = 64 run for row 2 (default: the run nearest the median R^2_nl on panels d-f)")
-    p.add_argument("--kl-run", default=None)
+                   help="H = 512 run for row 2 (default: the run nearest the median R^2_nl on panels d-f)")
+    p.add_argument("--kl-run", default=None,
+                   help="run for panel c (default: figure 4's DINO membrane-stiffness run, "
+                        "the median k-means ARI of k_l)")
     p.add_argument("--early", type=int, default=EARLY, help="snapshot epoch for panel d")
     p.add_argument("--late", type=int, default=LATE, help="snapshot epoch for panels e, f")
     p.add_argument("--output", default="./figures/combined_embedding_figure.png")
     p.add_argument("--dpi", type=int, default=300)
     add_source_args(p)
     args = apply_source_args(p.parse_args())
-    args.kl_filters = cfg.get("kl_filters")
-    if ckpt_root() is not None and args.kl_run is None and cfg.get("kl_ckpt_seed") is not None:
-        args.kl_run = f"seed_{cfg['kl_ckpt_seed']}"
     return args
 
 
@@ -555,8 +632,6 @@ if __name__ == "__main__":
         kl_run_name=args.kl_run,
         growth_experiment=args.growth_experiment,
         grok_experiment=args.grok_experiment,
-        kl_experiment=args.kl_experiment,
-        kl_filters=args.kl_filters,
         output_path=args.output,
         dpi=args.dpi,
         early=args.early,

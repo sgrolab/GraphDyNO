@@ -4,16 +4,14 @@ figure2:
 
 figure3:
   growth: growing_cells_dino
-  kl: membrane_stiffness_clusters
-  kl_filters:
-    embedding: dino
-    ablation: full_int
-  kl_ckpt_seed: 170
+  # panel c draws figure 4's DINO membrane-stiffness run (figure4.median_ari_run)
 
 figure4:
+  # --ckpt-dir only: drawn instead of the median-ARI seed when it ties that ARI, so the
+  # panel shows the run MLflow's run order picks (seed 100 for this branch's runs).
   ckpt_median_seeds:
     membrane_stiffness_clusters:
-      dino: 110
+      dino: 100
 
 sweeps:
   oscillation: oscillation_paper
@@ -68,7 +66,7 @@ timescales:
 grok_h64:
   experiment: osc_grok_param_count
   param_filters:
-    model.hidden_dim: 64
+    model.hidden_dim: 512
     training.n_epochs: 200
     training.rollout.schedule: "[[0, 1], [40, 2], [80, 4]]"
   early_epoch: 40

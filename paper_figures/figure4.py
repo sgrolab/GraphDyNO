@@ -170,6 +170,53 @@ def _fetch_full_runs(experiment_name, param_filters):
     return out
 
 
+def _scored_runs(runs, primary):
+    """[(run, embedding, target, ARI)] for the runs whose final checkpoint holds `primary`,
+    in run order (the order the median pick breaks ties in)."""
+    out = []
+    for r in runs:
+        emb, meta = load_emb_meta(r)
+        if emb is None or primary not in meta:
+            continue
+        out.append((r, emb, meta[primary], _recovery_ari(emb, meta[primary])))
+    return out
+
+
+def _median_seed_index(aris, seeds, experiment, embedding):
+    """Index of the seed a scatter panel draws: the median ARI.
+
+    With an even number of seeds the median falls between the two middle seeds; take the
+    lower one so the panel never looks better than the median. Ties keep run order. From a
+    checkpoint tree a seed pinned in experiments.yaml (figure4.ckpt_median_seeds) is drawn
+    instead when it ties that ARI, so the panel shows the run MLflow's order picks.
+    """
+    order = np.argsort(aris, kind="stable")
+    k = int(order[(len(aris) - 1) // 2])
+    pins = _CKPT_MEDIAN_SEEDS.get(experiment, {}) if ckpt_root() is not None else {}
+    pin = str(pins.get(embedding))
+    if pin in seeds:
+        k_pin = seeds.index(pin)
+        if aris[k_pin] == aris[k]:
+            k = k_pin
+        else:
+            print(f"  [{experiment}] pinned {embedding} seed {pin} does not tie "
+                  f"the median ARI; using the median seed")
+    return k
+
+
+def median_ari_run(slug, embedding="dino"):
+    """(run, ARI, n seeds) that figure 4's scatter panel draws for one dataset
+    (SPECS slug osc / mem / adh) and encoder; figure3 panel c draws the same run."""
+    spec = next(s for s in SPECS if s["slug"] == slug)
+    runs = _fetch_full_runs(spec["experiment"], spec["filters"])[embedding]
+    scored = [s for s in _scored_runs(runs, spec["primary"]) if np.isfinite(s[3])]
+    if not scored:
+        raise SystemExit(f"[{spec['experiment']}] no {embedding} run to score")
+    seeds = [str(s[0].data.params.get("model.seed")) for s in scored]
+    k = _median_seed_index([s[3] for s in scored], seeds, spec["experiment"], embedding)
+    return scored[k][0], scored[k][3], len(scored)
+
+
 def _build_spec_data(spec):
     runs_by_emb = _fetch_full_runs(spec["experiment"], spec["filters"])
     primary = spec["primary"]
@@ -181,11 +228,7 @@ def _build_spec_data(spec):
     seed_ids = {e: [] for e in EMBEDDINGS}
     rows = []
     for e in EMBEDDINGS:
-        for r in runs_by_emb[e]:
-            emb, meta = load_emb_meta(r)
-            if emb is None or primary not in meta:
-                continue
-            ari = _recovery_ari(emb, meta[primary])
+        for r, emb, target, ari in _scored_runs(runs_by_emb[e], primary):
             rows.append({
                 "embedding": e,
                 "embedding_label": EMBEDDING_LABELS[e],
@@ -197,26 +240,14 @@ def _build_spec_data(spec):
                 "ARI": ari,
             })
             if np.isfinite(ari):
-                seeds_per_emb[e].append((ari, _normalize_emb(emb), meta[primary]))
+                seeds_per_emb[e].append((ari, _normalize_emb(emb), target))
                 seed_ids[e].append(str(r.data.params.get("model.seed")))
 
-    pins = _CKPT_MEDIAN_SEEDS.get(spec["experiment"], {}) if ckpt_root() is not None else {}
     chosen_per_emb, scatter_seed = {}, {}
     for e, seeds in seeds_per_emb.items():
         if not seeds:
             continue
-        # With an even number of seeds the median falls between the two middle
-        # seeds; take the lower one so the panel never looks better than the median.
-        order = np.argsort([s[0] for s in seeds], kind="stable")
-        k = order[(len(seeds) - 1) // 2]
-        pin = str(pins.get(e))
-        if pin in seed_ids[e]:
-            k_pin = seed_ids[e].index(pin)
-            if seeds[k_pin][0] == seeds[k][0]:
-                k = k_pin
-            else:
-                print(f"  [{spec['experiment']}] pinned {e} seed {pin} does not tie "
-                      f"the median ARI; using the median seed")
+        k = _median_seed_index([s[0] for s in seeds], seed_ids[e], spec["experiment"], e)
         chosen_per_emb[e] = seeds[k]
         scatter_seed[e] = seed_ids[e][k]
 

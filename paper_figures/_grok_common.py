@@ -1,4 +1,4 @@
-"""Per-epoch embedding snapshots of the H = 64 oscillation runs, shared by
+"""Per-epoch embedding snapshots of the H = 512 oscillation runs, shared by
 figure3.py (row 2), figure3_supp.py and grok_recovery_table.py. figure3.py scores
 every run (score_runs) to draw the median one (median_index);
 figure3_supp.py draws the same run.

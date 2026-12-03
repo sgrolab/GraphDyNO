@@ -311,7 +311,7 @@ python paper_figures/scale_only_supp.py     # Supp — scale-only ablation
 python paper_figures/metrics_table.py       # Supp — extended metrics table
 python paper_figures/results_table.py       # Supp — NC tables
 python paper_figures/loss_table.py          # Supp — val-loss table
-python paper_figures/grok_recovery_table.py # Supp — epoch 40/200 recovery R² (H = 64)
+python paper_figures/grok_recovery_table.py # Supp — epoch 40/200 recovery R² (H = 512)
 python paper_figures/polyhoop_snapshots_combined.py  # Supp — trajectory snapshots
 python paper_figures/complex_cases_table.py    # Table 1 — all three columns (+ .tex)
 python paper_figures/arch_sweep_table.py       # Supp — architecture sweep table
@@ -326,13 +326,24 @@ The mapping from figure script → MLflow experiment name lives in
 (e.g. `--experiment <name>`, `--oscillation-experiment <name>`); see
 `<script>.py --help`.
 
-The single-run figures (`figure2.py`, `figure3.py`) pick the best run
-from each experiment by `val_loss`. The oscillatory panels (figure3 d–f,
-`figure3_supp.py`) instead draw the epoch-40 and epoch-200 embedding
-snapshots of one H = 64 run, seed 40 by default (`grok_h64.figure_seed` in
-`experiments.yaml`; `--grok-run` picks another). To force a specific seed elsewhere, pass `--run-name
-<mlflow-run-name>` to `figure2.py` or `--growth-run` / `--kl-run` to
-`figure3.py`.
+`figure2.py` draws the best run of its experiment by `val_loss`
+(`--run-name <mlflow-run-name>` picks another). `figure3.py` scores every run
+of each panel's experiment (20 seeds with the shared hyperparameters) and draws
+the median one:
+
+- a–b (`growing_cells_dino`, best checkpoint): the median R²_nl of γ from λ,
+  the score panel b prints. Seed 150 (R²_nl 0.97).
+- c (`membrane_stiffness_clusters`, DINO, final checkpoint): the run figure 4's
+  DINO membrane-stiffness panel draws, the median k-means ARI of k_ℓ. All 20
+  runs reach ARI 1.00; both figures draw seed 100.
+- d–f and `figure3_supp.py` (`osc_grok_param_count`, H = 512): the epoch-40 and
+  epoch-200 embedding snapshots of the run nearest the median on all three of
+  panels d–f (R²_nl of αω at epoch 40, α and ω at epoch 200). Seed 140.
+
+With an even number of runs, a–c draw the lower of the two middle runs. In a–b
+ties go to the lowest seed, and c breaks ties as figure 4 does. `--growth-run`,
+`--kl-run` and `--grok-run` pick another run by name (`seed_<N>` with
+`--ckpt-dir`).
 
 To regenerate from the exported `model_checkpoints/` tree instead of MLflow,
 pass `--ckpt-dir` (a bare flag means `./model_checkpoints`) or set

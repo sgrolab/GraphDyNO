@@ -1,6 +1,6 @@
 """Supplementary figure for figure3.
 
-Both rows are one H = 64 run (`run_training.sh grok-h64`), the same run and
+Both rows are one H = 512 run (`run_training.sh grok-h64`), the same run and
 snapshots as figure3's row 2: the run nearest the median R^2_nl on figure3's
 panels d-f (figure3._pick_grok), or --grok-run. Each panel prints that run's own R^2 (full
 lambda), which also go to figure3_supp.values.tsv next to the output for table_values.py:
@@ -137,7 +137,7 @@ def make_figure(grok_run_name=None,
 def _parse_args():
     p = argparse.ArgumentParser(description="Supplementary figure for figure3")
     p.add_argument("--grok-experiment", default=None,
-                   help="H = 64 experiment (default: grok_h64 in experiments.yaml)")
+                   help="H = 512 experiment (default: grok_h64 in experiments.yaml)")
     p.add_argument("--grok-run", default=None,
                    help="Explicit MLflow run name (default: the median run, as in figure3).")
     p.add_argument("--early", type=int, default=EARLY, help="snapshot epoch for row 0")

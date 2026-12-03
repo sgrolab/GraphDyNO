@@ -1,7 +1,7 @@
 """Table tab:grok_recovery — recovery of alpha, omega and alpha*omega from the
 parameter embedding at epoch 40 and epoch 200.
 
-Both columns come from the same H = 64 oscillation runs
+Both columns come from the same H = 512 oscillation runs
 (`run_training.sh grok-h64`), read from their per-epoch embedding snapshots
 (_grok_common) rather than from a best or last checkpoint, so the early and
 late embeddings are the same model at two points in training. These are the
@@ -92,7 +92,7 @@ def _to_latex(per_run):
         r"  \centering",
         r"  \caption{Recovery of $\alpha$, $\omega$, and $\alpha\omega$ from the "
         r"parameter embedding at two epochs of the same training runs "
-        r"($H = 64$; median \textcolor{iqrgray}{[IQR]} across runs). $R^2_{\mathrm{lin}}$ uses an "
+        r"($H = 512$; median \textcolor{iqrgray}{[IQR]} across runs). $R^2_{\mathrm{lin}}$ uses an "
         r"in-sample linear fit; $R^2_{\mathrm{nl}}$ is the 5-fold "
         r"cross-validated kernel-ridge score.}",
         r"  \label{tab:grok_recovery}",
@@ -117,7 +117,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--experiment", default=None,
-                        help="H = 64 experiment (default: grok_h64 in experiments.yaml)")
+                        help="H = 512 experiment (default: grok_h64 in experiments.yaml)")
     parser.add_argument("--early", type=int, default=EARLY)
     parser.add_argument("--late", type=int, default=LATE)
     parser.add_argument("--output", default="./figures/grok_recovery_table.csv")
