@@ -213,30 +213,40 @@ def _plan_selection(cache_dir, s, bspec, bid, *, cache_id, traj_idx, T, N,
                     verbose=True):
     """Select from every banked kind, resolve collisions, build the maps."""
     episodic = bool(s["episodic"])
+    nest_rates = s.get("nest_rates")
     plans, keeps, n_banked = {}, {}, {}
     raw_plans, rates = {}, {}
     for kind in PLAN_KINDS:
         rate = float(s["kinds"][kind]["rate"])
-        if rate <= 0:
+        nest = float(nest_rates[kind]) if nest_rates is not None else 0.0
+        if rate <= 0 and nest <= 0:
             continue
-        _check_severity(kind, s["kinds"][kind], bspec["kinds"][kind],
-                        bspec["name"], episodic=episodic)
+        if rate > 0:
+            # Only the level's own kinds put rows into the run. A nest-only
+            # kind shapes the reference draw from its plan alone, whatever
+            # severity the level file happens to carry for it.
+            _check_severity(kind, s["kinds"][kind], bspec["kinds"][kind],
+                            bspec["name"], episodic=episodic)
         plan = load_plan(cache_dir, bid, kind, cache_id, traj_idx,
                          expect_T=T, expect_N=N)
-        n_banked[kind] = int(np.asarray(plan["rank"]).size)
         raw_plans[kind] = plan
+        if rate <= 0:
+            continue
+        n_banked[kind] = int(np.asarray(plan["rank"]).size)
         rates[kind] = rate
         if episodic:
             plans[kind] = plan
             keeps[kind] = select(plan, rate)
 
-    if not episodic and raw_plans:
+    if not episodic and rates:
         # One shared occupancy across all kinds, so a collision costs a retry
         # rather than a frame — see `bank.select_frames`. Each selection is then
         # wrapped in a plan-shaped dict of single-frame "episodes" so the rest
-        # of the pipeline runs unchanged.
+        # of the pipeline runs unchanged. With `nest_rates` the occupancy is the
+        # reference draw's and this level keeps a per-slot prefix of it.
         selected_frames, shortfalls = select_frames(
-            raw_plans, rates, level_seed=int(s["seed"]))
+            raw_plans, rates, level_seed=int(s["seed"]),
+            nest_rates=nest_rates)
         for kind, short in sorted(shortfalls.items()):
             worst = min(short.values())
             want = int(round(rates[kind] * T))
@@ -308,6 +318,8 @@ def _plan_selection(cache_dir, s, bspec, bid, *, cache_id, traj_idx, T, N,
     for kind in PLAN_KINDS:
         if kind not in plans:
             report.per_kind[kind] = {"n_episodes": 0, "realized_rate": 0.0}
+            if nest_rates is not None:
+                report.per_kind[kind]["nest_rate"] = float(nest_rates[kind])
             continue
         rep = dict(plans[kind]["report"])
         rep.update(realized_stats(plans[kind], accepted[kind]))
@@ -325,6 +337,8 @@ def _plan_selection(cache_dir, s, bspec, bid, *, cache_id, traj_idx, T, N,
         rep["n_collision_drops"] = int(dropped[kind])
         rep["bank_rate"] = float(plans[kind]["rate"])
         rep["episodic"] = episodic
+        if nest_rates is not None:
+            rep["nest_rate"] = float(nest_rates[kind])
         report.per_kind[kind] = rep
         report.infeasible_slots[kind] = list(plans[kind]["infeasible_slots"])
     return selected, events, src_t, src_n, op, report
